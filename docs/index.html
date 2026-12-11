@@ -354,6 +354,16 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
 .benchsrc dt{font-weight:600;color:var(--ink)}
 .benchsrc dd{margin:0;color:var(--ink-secondary)}
 @media (max-width:600px){.benchsrc dl div{grid-template-columns:1fr;gap:2px}}
+
+.papers{margin:0;border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:6px 20px}
+.papers div{display:grid;grid-template-columns:330px 1fr;gap:16px;padding:14px 0;border-top:1px solid var(--rule)}
+.papers div:first-child{border-top:0}
+.papers dt{display:flex;flex-direction:column;gap:3px}
+.papers dt b{font-size:15.5px;letter-spacing:-.01em;color:var(--ink)}
+.pnum{font-size:12px;color:var(--ink-muted)}
+.pnum a{color:var(--accent);font-weight:600}
+.papers dd{margin:0;font-size:15px;line-height:1.5;color:var(--ink-secondary)}
+@media (max-width:700px){.papers div{grid-template-columns:1fr;gap:6px}}
 .jobrow.calib{margin-top:34px;border-top:1px solid var(--rule);padding-top:30px}
 .btn{border-radius:999px}
 #lab .ticker{margin:0 0 22px}
@@ -689,6 +699,18 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
           <a href="https://github.com/mikewolfd/full-silicon/tree/main/docs/benchmarks/baselines" target="_blank" rel="noopener">Raw JSON receipts ↗</a>
           <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">Read the 8 papers ↗</a>
         </div>
+      </div>
+    </section>
+
+    <section class="section" id="research">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">The Research</p>
+          <h2>Eight papers. The math is machine-checked.</h2>
+          <p>Every method starts as a paper. The math in all eight is proved in Lean 4 and re-checked by independent proof checkers. The proofs cover the math; the speed and accuracy above are measured.</p>
+        </div>
+        <dl class="papers"><div><dt><span class="pnum mono">Papers <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/01-quantization-locks-what-covering-breaks/main.pdf" target="_blank" rel="noopener">1</a>, <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/04-where-optimal-lattices-break/main.pdf" target="_blank" rel="noopener">4</a>, <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/05-crystallization-beyond-e8/main.pdf" target="_blank" rel="noopener">5</a>, <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/06-barnes-wall-tower-and-64d-zador-wall/main.pdf" target="_blank" rel="noopener">6</a></span><b>The compression math</b></dt><dd>Proves which compression codes keep the most quality at each size, and where bigger codes stop paying off. It's the basis of how Full Silicon shrinks models.</dd></div><div><dt><span class="pnum mono">Paper <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/02-routers-cut-your-bits-in-half/main.pdf" target="_blank" rel="noopener">2</a></span><b>Routers Cut Your Bits in Half</b></dt><dd>How to compress mixture-of-experts models, like gpt-oss and Qwen, to about half the bits.</dd></div><div><dt><span class="pnum mono">Paper <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/03-keys-arent-spheres/main.pdf" target="_blank" rel="noopener">3</a></span><b>Keys Aren't Spheres</b></dt><dd>Stores a model's memory of what it has read in 32 bytes per key, so long documents fit in far less memory.</dd></div><div><dt><span class="pnum mono">Paper <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/07-bit-depth-beats-cardinality/main.pdf" target="_blank" rel="noopener">7</a></span><b>Bit-Depth Beats Cardinality</b></dt><dd>Search indexes 7× smaller, with near-identical results.</dd></div><div><dt><span class="pnum mono">Paper <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/08-gated-vlms-attention-hallucination/main.pdf" target="_blank" rel="noopener">8</a></span><b>Sinks Vanish, Detectors Still Fail</b></dt><dd>Why OCR models make things up, and the free check behind setting your own error rate.</dd></div></dl>
+        <div class="lab-foot"><a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">All eight papers and their proofs ↗</a></div>
       </div>
     </section>
 
