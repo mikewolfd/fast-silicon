@@ -2797,7 +2797,7 @@ def render_showcase_pareto_svg(report: Mapping[str, Any]) -> str:
 
     pts = _sanitize_pareto_points(_extract_pareto_points(report))
     host = report.get("host") or {}
-    title = "fast-silicon 5-Workload Showcase Pareto (Accuracy vs Throughput)"
+    title = "Full Silicon 5-Workload Showcase Pareto (Accuracy vs Throughput)"
     subtitle = (
         f"{host.get('chip', 'Host')} ({host.get('mem_gb', 0)} GB) | "
         f"workloads: {', '.join(report.get('selected_workloads') or WORKLOAD_NAMES)} | "
@@ -2908,7 +2908,7 @@ def render_showcase_pareto_svg(report: Mapping[str, Any]) -> str:
         f'font-size="12" font-weight="700">Showcase Series</text>'
     )
     legend_rows = (
-        ("fast-silicon (fast-*)", "#22c55e", False),
+        ("Full Silicon (fast-*)", "#22c55e", False),
         ("stock MLX (length-sorted)", "#f59e0b", False),
         ("stock MLX (vanilla)", "#94a3b8", False),
         ("100K CPU Hybrid (0 GB GPU)", "#38bdf8", False),

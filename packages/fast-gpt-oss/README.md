@@ -11,8 +11,8 @@ Zero telemetry, no account, and runs 100% offline after weight download (~11-12 
 ## Quickstart (~11-12 GB model download)
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-gpt-oss --inexact
 
 .venv/bin/gpt-oss setup-weights --no-local-files-only

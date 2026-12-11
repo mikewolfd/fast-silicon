@@ -1,8 +1,13 @@
 # Changelog
 
-All notable changes to `fast-silicon` are documented in this file.
+All notable changes to `Full Silicon` (`full-silicon`, formerly `fast-silicon`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased] - 2026-12-10
+
+### Changed
+- **Project rebrand (`fast-silicon` -> `Full Silicon` / `full-silicon`):** Renamed the root `uv` workspace package (`pyproject.toml`) and repository identity to `full-silicon` (*"Your Mac is the cloud you've been renting"*), refreshed `README.md`, showcase/throughput SVGs (`docs/benchmarks/pareto_showcase.svg`, `docs/assets/throughput_{light,dark}.svg`, `scripts/bench_lib/showcase.py`), agent guides, package READMEs, and `scripts/sync_from_siblings.py` (supports both `../full-silicon/` and legacy `../fast-silicon/` sibling links). Added `full-silicon-{hw-check,bench,probe,audit}` CLI aliases in `packages/fast-shared/pyproject.toml` while preserving all existing `fast-*` package names, `fast-silicon-*` CLI entrypoints, `FAST_SILICON_*` env vars, and `$HOME/.cache/fast-silicon` paths for zero breakage.
 
 ## [Unreleased] - 2026-12-05
 

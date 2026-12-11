@@ -1,12 +1,12 @@
-# `fast-silicon` Architecture, Kernel, Codec & Settings Inventory
+# `Full Silicon` (`full-silicon`) Architecture, Kernel, Codec & Settings Inventory
 
-Ground-truth, code-verified catalog of shipped architectural designs, custom Metal / NAX / C++17 SIMD / ANE kernels, quantization & cache codecs, CLI surfaces, environment variables, and hardware auto-triggers across all 11 packages in `fast-silicon`.
+Ground-truth, code-verified catalog of shipped architectural designs, custom Metal / NAX / C++17 SIMD / ANE kernels, quantization & cache codecs, CLI surfaces, environment variables, and hardware auto-triggers across all 11 packages in `Full Silicon` (`full-silicon`).
 
 ## Monorepo Package, CLI & Skill Index
 
 | Package | Role | CLI Entrypoints (`pyproject.toml`) | Platform Scope |
 | --- | --- | --- | --- |
-| `packages/fast-shared` | Shared MLX/Metal 4/Core ML/ANE runtime, cross-platform C++17 SIMD retrieval/BM25/LoomKV/PLE/MESC/RHT-128 kernels, lattice/trellis/KV codecs, AGX spill guard, Parity Gate v2, servers, ETL, eval, canonical repo skills | `fast-silicon-hw-check`, `fast-silicon-bench`, `fast-silicon-probe`, `fast-silicon-audit`, `fast-bench-check`, `fast-ir-guard`, `fast-hutchinson-kkt`, `fast-gpu-queue` *(plus repo scripts `scripts/spill_guard.py`, `scripts/bench_vpack_peers.py`, `scripts/benchmark_outcomes.py`)* | macOS Apple Silicon (CPU retrieval/eval/codecs also Linux `x86_64`/`ARM64`) |
+| `packages/fast-shared` | Shared MLX/Metal 4/Core ML/ANE runtime, cross-platform C++17 SIMD retrieval/BM25/LoomKV/PLE/MESC/RHT-128 kernels, lattice/trellis/KV codecs, AGX spill guard, Parity Gate v2, servers, ETL, eval, canonical repo skills | `full-silicon-hw-check`, `full-silicon-bench`, `full-silicon-probe`, `full-silicon-audit` *(legacy aliases: `fast-silicon-*`)*, `fast-bench-check`, `fast-ir-guard`, `fast-hutchinson-kkt`, `fast-gpu-queue` *(plus repo scripts `scripts/spill_guard.py`, `scripts/bench_vpack_peers.py`, `scripts/benchmark_outcomes.py`)* | macOS Apple Silicon (CPU retrieval/eval/codecs also Linux `x86_64`/`ARM64`) |
 | `packages/fast-worker` | Pure-stdlib multi-machine hardware-aware job queue, coordinator & fair-share scheduler | `fast-worker` | macOS Apple Silicon + Linux `x86_64`/`ARM64` (zero third-party deps) |
 | `packages/fast-bge-small` | `BGE-small-en-v1.5` dense embedder (GPU + ANE + FP32 AMX CPU) | `bge-small` | macOS Apple Silicon + portable C++17 CPU |
 | `packages/fast-embeddinggemma-2` | `EmbeddingGemma-2` multimodal/text embedder (GPU + ANE + opt-in CPU-SME) | `embeddinggemma-2` | macOS Apple Silicon + portable Q8_0 CPU |

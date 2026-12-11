@@ -1,4 +1,4 @@
-# fast-silicon benchmarks
+# Full Silicon (`full-silicon`) benchmarks
 
 On the 24 GB M5, `fast-embeddinggemma-2` and OpenInfinity’s public export had nearly identical warm single-query latency. On the same 2,000 pretokenized documents, the project encoded 3.27 times as many tokens per second. The repaired Gemma extraction default scored 0.946 field F1 with every response schema-valid. The decision-model comparison now checks pretrained weights and uses one scorer per process. [Query and indexing runs](#warm-query-corpus-and-packing) · [Extraction results](#structured-generation) · [Decision models](#task-quality-and-elapsed-time)
 
@@ -10,7 +10,7 @@ An engine is the software that runs a model. All four choices below run locally 
 
 | Label in this guide | What the benchmark runs |
 | --- | --- |
-| `fast-silicon` package (for example, `fast-embeddinggemma-2`) | This project’s code for batching inputs and choosing where to run the model. Depending on the package, it can use MLX on the GPU, Core ML on the Apple Neural Engine (ANE), or both. The saved Core ML comparison calls this result `native`. |
+| `Full Silicon` package (for example, `fast-embeddinggemma-2`) | This project’s code for batching inputs and choosing where to run the model. Depending on the package, it can use MLX on the GPU, Core ML on the Apple Neural Engine (ANE), or both. The saved Core ML comparison calls this result `native`. |
 | Stock MLX | The public model and MLX library named in the row, such as `mlx-embeddings`, `mlx-vlm`, `mlx-lm` or `pplx-context-mlx`. |
 | Public Core ML export | A publisher’s preconverted model, such as `OpenInfinity/embeddinggemma-2-coreml-int8`. The benchmark adapter prepares its inputs, calls Apple’s Core ML runtime and scores its outputs. |
 | Apple CoreAI | A separate Apple runtime for `.aimodel` files, tested on the M5. `CoreAI-Opt` in the audit is a model conversion and optimization tool. |
@@ -229,13 +229,13 @@ On Category 4, the `fast-*` (`llg_on`) runs enforce the target JSON Schema durin
 
 ## Public Core ML results
 
-Five public Core ML exports ran the same locked questions as the corresponding `fast-silicon` packages on each Mac. Each export produced a valid output for every item. The comparison uses the November 20 `fast-decision-models` run with Kev’s automatic cache policy and the earlier full runs for the other project packages. The saved results include model revisions, per-task scores, memory and warm timings. [Machine-readable results](benchmarks/coreml-20261120.json)
+Five public Core ML exports ran the same locked questions as the corresponding `Full Silicon` packages on each Mac. Each export produced a valid output for every item. The comparison uses the November 20 `fast-decision-models` run with Kev’s automatic cache policy and the earlier full runs for the other project packages. The saved results include model revisions, per-task scores, memory and warm timings. [Machine-readable results](benchmarks/coreml-20261120.json)
 
 ### Task quality and elapsed time
 
-For scores, times and memory, the **`fast-silicon` package comes first and the named public Core ML export comes second**. A rate ratio below 1 favors the public export. EOT measures score units per second. Memory is the measured combined footprint of each scored run. The 500 EmbeddingGemma items include 150 short retrieval queries and the same 175 legal questions evaluated with two passage sizes. The decision suite comprises 600 faithfulness examples, 550 intent questions and 250 best-of-four choices.
+For scores, times and memory, the **`Full Silicon` package comes first and the named public Core ML export comes second**. A rate ratio below 1 favors the public export. EOT measures score units per second. Memory is the measured combined footprint of each scored run. The 500 EmbeddingGemma items include 150 short retrieval queries and the same 175 legal questions evaluated with two passage sizes. The decision suite comprises 600 faithfulness examples, 550 intent questions and 250 best-of-four choices.
 
-| Public Core ML export | Mac | Scored items | Mean task score | Score units/s | Elapsed seconds | Combined memory (GB) | Rate ratio (fast-silicon ÷ public export) |
+| Public Core ML export | Mac | Scored items | Mean task score | Score units/s | Elapsed seconds | Combined memory (GB) | Rate ratio (Full Silicon ÷ public export) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | BGE-small · sidekickd FP16 | M4 Pro | 325 | 0.4737 / 0.4739 | 12.634 / 2.382 | 12.2 / 64.7 | 1.55 / 0.74 | 5.30× |
 | BGE-small · sidekickd FP16 | M5 | 325 | 0.4737 / 0.4739 | 13.061 / 2.567 | 11.8 / 60.0 | 1.54 / 0.54 | 5.09× |
@@ -542,7 +542,7 @@ On 48 reasoning and instruction tasks, 4-bit completed 29 valid responses in 369
 
 ## 8. Reproducible CLI Invocations
 
-All commands run from the `fast-silicon` repository root using `.venv/bin/python` (all GPU/ANE runs self-serialize via `fast-worker` or `/tmp/m4_gpu_validation.lock`; pass `TMPDIR=/private/tmp` on macOS).
+All commands run from the `full-silicon` repository root using `.venv/bin/python` (all GPU/ANE runs self-serialize via `fast-worker` or `/tmp/m4_gpu_validation.lock`; pass `TMPDIR=/private/tmp` on macOS).
 
 ### 0. 5-Workload Showcase Suite, `<60 s` Dev-Loop & Standing CPU Hybrid Search
 

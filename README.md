@@ -1,9 +1,13 @@
-# fast-silicon
+# Full Silicon
 
-Local Apple Silicon engines for bulk embeddings, document OCR, decision scoring, and schema-constrained JSON extraction. Built to replace cloud ML API bills at batch scale by running the Metal GPU and 16-core Apple Neural Engine (ANE) concurrently, with zero telemetry, no account, and 100% offline execution after weight download.
+**Your Mac is the cloud you've been renting.**
+
+Stock MLX runs the Metal GPU and leaves the 16-core Apple Neural Engine asleep. Core ML runs the Neural Engine and leaves the GPU idle. Most local runners are built for single-user `B=1` chat and fall off a swap cliff the moment you hand them real batch work.
+
+**Full Silicon** turns the whole chip on—Metal GPU, 16-core ANE, CPU SIMD/AMX, and unified memory working concurrently—so the Mac already on your desk runs bulk embeddings, document OCR, schema-locked JSON extraction, decision scoring, 100K hybrid search, and 35B MoE pipelines 100% offline, with zero telemetry and a $0.00 API bill.
 
 <picture>
-  <img alt="fast-silicon 5-Workload Showcase Pareto Frontier (Accuracy vs. Throughput, bubble = 4-bucket Peak GB) versus unpatched stock MLX" src="docs/benchmarks/pareto_showcase.svg">
+  <img alt="Full Silicon 5-Workload Showcase Pareto Frontier (Accuracy vs. Throughput, bubble = 4-bucket Peak GB) versus unpatched stock MLX" src="docs/benchmarks/pareto_showcase.svg">
 </picture>
 
 ## Requirements
@@ -15,8 +19,8 @@ Local Apple Silicon engines for bulk embeddings, document OCR, decision scoring,
 ## Quickstart (`fast-bge-small`, ~0.15-0.35 GB prebuilt download)
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-bge-small --inexact
 make -C packages/fast-bge-small native
 .venv/bin/bge-small setup-weights
@@ -39,7 +43,7 @@ To install multiple packages or build tools, run `uv sync --extra dev --extra ex
 
 ## How it works
 
-Stock MLX uses the Metal GPU and leaves the 16-core ANE idle, while Core ML uses the ANE and leaves the GPU idle. Most local runners are also tuned for single-user `B=1` chat instead of offline batch ETL jobs that share the same system prompt and JSON schema across thousands of rows.
+You didn't hit the limit of your Mac when stock local runners crawled or hit swap—you hit the limit of software that only fires one engine at a time and pads every batch like interactive chat.
 
 ```text
   Variable-length batch (sorted by token count)
@@ -52,7 +56,7 @@ Pair that dual-accelerator scheduler with zero-padding sequence packing, shared 
 
 ## Packages
 
-For the complete package-by-package catalog of architectural designs, custom Metal / Metal 4 NAX / Core ML ANE / C++17 SIMD kernels, codecs, CLI flags, environment variables, and hardware auto-triggers, see [`docs/INVENTORY.md`](docs/INVENTORY.md).
+Individual workspace packages retain their stable `fast-*` Python package and import names under the `Full Silicon` monorepo. For the complete package-by-package catalog of architectural designs, custom Metal / Metal 4 NAX / Core ML ANE / C++17 SIMD kernels, codecs, CLI flags, environment variables, and hardware auto-triggers, see [`docs/INVENTORY.md`](docs/INVENTORY.md).
 
 | Workload | Package | What you get | Prebuilt download |
 | --- | --- | --- | --- |
@@ -137,8 +141,8 @@ Repository operating rules for coding agents live in [`AGENTS.md`](AGENTS.md) an
 
 ## Prior Art, Development & License
 
-- **Compared to `mlx-lm` / `mlx-vlm` and `llama.cpp`:** Those excel at general interactive chat and broad GGUF/MLX model coverage; `fast-silicon` targets high-volume Apple Silicon batch pipelines with ANE offloading, shared-prefix KV reuse, and compact retrieval.
-- **Compared to public Core ML exports & Apple CoreAI:** Standalone Core ML models save RAM on single models, while `fast-silicon` adds long-context GPU fallback (`2K-32K`), batch work-stealing, and unified Python/Parquet CLIs.
+- **Compared to `mlx-lm` / `mlx-vlm` and `llama.cpp`:** Those excel at general interactive chat and broad GGUF/MLX model coverage; `Full Silicon` targets high-volume Apple Silicon batch pipelines with ANE offloading, shared-prefix KV reuse, and compact retrieval.
+- **Compared to public Core ML exports & Apple CoreAI:** Standalone Core ML models save RAM on single models, while `Full Silicon` adds long-context GPU fallback (`2K-32K`), batch work-stealing, and unified Python/Parquet CLIs.
 - **Acknowledgments:** [`zm2231/pplx-context-mlx`](https://github.com/zm2231/pplx-context-mlx) (MIT) inspired `fast-pplx` memmap embeddings, tile-aligned slicing, and parity testing. Built on `mlx`, `mlx-lm`, `coremltools`, `llguidance`, `pypdfium2`, and upstream weights from BAAI, Google, Qwen, Perplexity, OpenAI, and ConvAI.
 
 Code is [MIT licensed](LICENSE) (downloaded upstream model weights remain subject to their original licenses). See [CHANGELOG.md](CHANGELOG.md) for release history and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor workflows, sibling repo syncing, and test suites.

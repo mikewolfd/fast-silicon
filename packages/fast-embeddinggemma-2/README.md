@@ -11,8 +11,8 @@ Zero telemetry, no account, and runs 100% offline after initial ~0.30-0.65 GB pr
 ## Quickstart
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-embeddinggemma-2 --inexact
 make -C packages/fast-embeddinggemma-2 native
 

@@ -1,10 +1,10 @@
-# AGENTS.md — `fast-silicon` Engineering & Agent Guide
+# AGENTS.md — `Full Silicon` (`full-silicon`) Engineering & Agent Guide
 
-Operating rules, verification targets, hardware scheduling workflow, and in-repo skills for AI coding agents and contributors working in `fast-silicon`.
+Operating rules, verification targets, hardware scheduling workflow, and in-repo skills for AI coding agents and contributors working in `Full Silicon` (`full-silicon`).
 
 ## Workspace Layout
 
-`fast-silicon` is a `uv` Python 3.12+ monorepo (`packages/*`) for hardware-limit Apple Silicon (`M4` Apple9 & `M5+` Apple10/NAX) ML inference, training, OCR, retrieval, and hardware-aware job orchestration (full architecture, kernel, codec, setting, and env-var catalog in [`docs/INVENTORY.md`](docs/INVENTORY.md)):
+`Full Silicon` (`full-silicon`) is a `uv` Python 3.12+ monorepo (`packages/*`) for full-chip Apple Silicon (`M4` Apple9 & `M5+` Apple10/NAX) ML inference, training, OCR, retrieval, and hardware-aware job orchestration (full architecture, kernel, codec, setting, and env-var catalog in [`docs/INVENTORY.md`](docs/INVENTORY.md)):
 
 | Package | Role | Platform Scope |
 | --- | --- | --- |

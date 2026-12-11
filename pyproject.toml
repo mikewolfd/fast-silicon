@@ -1,10 +1,11 @@
 [project]
-name = "fast-silicon"
+name = "full-silicon"
 version = "0.1.0"
-description = "Hardware-limit Apple Silicon (M4 / M5+ Metal 4 MPP + 16-core ANE + CPU SME) ML inference and embedding workspace."
+description = "Your Mac is the cloud you've been renting — full-chip Apple Silicon (Metal GPU + 16-core ANE + CPU SIMD) engines for bulk embeddings, OCR, JSON extraction, decision scoring, and MoE inference."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
+urls = { Homepage = "https://github.com/mikewolfd/full-silicon", Repository = "https://github.com/mikewolfd/full-silicon", Issues = "https://github.com/mikewolfd/full-silicon/issues" }
 dependencies = [
     "mlx>=0.32.4",
     "fast-shared",

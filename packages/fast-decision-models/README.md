@@ -19,8 +19,8 @@ Scoring runs offline once the weights are staged. The prebuilt Laya ANE and Kev-
 ## Quickstart
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-decision-models --inexact
 make -C packages/fast-decision-models native
 

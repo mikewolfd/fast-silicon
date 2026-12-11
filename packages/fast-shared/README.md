@@ -1,6 +1,6 @@
 # fast-shared
 
-Shared Apple Silicon runtime, hardware dispatch policy, compact vector indexing, KV compression, Parquet ETL pipelines, HTTP serving, and memory measurement used across [`fast-silicon`](https://github.com/mikewolfd/fast-silicon).
+Shared Apple Silicon runtime, hardware dispatch policy, compact vector indexing, KV compression, Parquet ETL pipelines, HTTP serving, and memory measurement used across [`Full Silicon`](https://github.com/mikewolfd/full-silicon).
 
 Runs 100% locally with zero telemetry and zero runtime dependency on `torch` or `transformers`. See [full cross-silicon benchmarks](../../docs/BENCHMARKS.md).
 
@@ -11,11 +11,11 @@ Runs 100% locally with zero telemetry and zero runtime dependency on `torch` or 
 ## Quickstart
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-shared --inexact
 
-.venv/bin/fast-silicon-hw-check          # Probe chip, RAM ceiling, and OS / Core AI support
+.venv/bin/full-silicon-hw-check          # Probe chip, RAM ceiling, and OS / Core AI support (alias: fast-silicon-hw-check)
 .venv/bin/fast-bench-check --check-ps    # Check for background GPU/CPU contenders before benchmarking
 .venv/bin/fast-ir-guard --strict-bool-mask --coreml packages/fast-shared/src packages/fast-shared/tests
 ```
@@ -64,7 +64,7 @@ mem = read_process_rusage_v6(os.getpid())  # Physical + Neural Engine footprint
 | `fast_shared.server` | `ManagedHTTPServer`, `UnifiedOpenAIServer`, `ChatMicroBatcher` (forwards `reasoning`, `thinking_budget_tokens`, `answer_max_tokens`) |
 | `fast_shared.coreai_pipeline` / `parallel_coreml` | `build_coreai_opt_config`, `compile_buckets_parallel`, `inspect_coreml_bundle_placement` |
 | `fast_shared.bench` / `outcome_eval` | `fast-bench-check`, `FourBucketMemoryProbe`, `read_process_rusage_v6`, `evaluate_promotion_gates`, `evaluate_legalbench_rankings` |
-| `fast_shared.hw_check` / `ir_dtype_guard` / `roofline` | `fast-silicon-hw-check`, `supports_apple10_nax`, `detect_apple10_d256_force_fused`, `fast-ir-guard`, `fast-silicon-probe`, `fast-silicon-audit` |
+| `fast_shared.hw_check` / `ir_dtype_guard` / `roofline` | `full-silicon-hw-check`, `full-silicon-probe`, `full-silicon-audit` *(legacy: `fast-silicon-*`)*, `supports_apple10_nax`, `detect_apple10_d256_force_fused`, `fast-ir-guard` |
 | `fast_shared.argmax` | `gpu_argmax_conf`, `gpu_argmax_nan`, `stats_to_logprob_margin` |
 | `fast_shared.metal_mpp` / `metal_mpp_int8` / `mpp_linear` / `ane_ffn` | `HEADER_MPP`, `mpp_linear_bf16`, `mpp_quantized_linear`, `MppQuantizedLinear`, `AneWave`, C++/ObjC++ headers |
 
@@ -83,7 +83,7 @@ The shared CLI and `embed_parquet` separate source reading (`--batch-rows`), enc
 
 `--resume` assumes source inputs, model, and chunk settings have not changed; write to a new output directory when changing them.
 
-For per-package benchmark tables across all 8 model packages, see the [`fast-silicon` README](../../README.md) and [cross-silicon benchmarks](../../docs/BENCHMARKS.md).
+For per-package benchmark tables across all model packages, see the [`Full Silicon` README](../../README.md) and [cross-silicon benchmarks](../../docs/BENCHMARKS.md).
 
 ## Optimizer skill plugin & tests
 

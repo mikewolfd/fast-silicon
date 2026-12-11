@@ -180,19 +180,53 @@ def _transform_markdown_links(text: str, *, sibling_prefix: str, package_dir: st
     return "".join(out_lines)
 
 
+_FULL_SILICON_SCRIPT_ALIASES = (
+    'full-silicon-hw-check = "fast_shared.hw_check:main"\n'
+    'full-silicon-bench = "fast_shared.hw_bench_cli:main"\n'
+    'full-silicon-probe = "fast_shared.roofline:main_probe"\n'
+    'full-silicon-audit = "fast_shared.roofline:main_audit"\n'
+)
+
+
 def _transform_content(pkg: str, rel: str, raw: bytes) -> bytes:
     """Resolve sibling package references in the monorepo's directory layout."""
     if rel.endswith(".md"):
-        # Sibling READMEs link out to the adjacent fast-silicon checkout. The imported copy lives inside it.
-        sibling_prefix = "../" * len(Path(rel).parts) + "fast-silicon/"
-        if sibling_prefix.encode() in raw:
+        text = raw.decode("utf-8")
+        changed = False
+        # Sibling READMEs link out to the adjacent full-silicon (or legacy fast-silicon) checkout.
+        # The imported copy lives inside the monorepo, so rewrite either prefix to relative monorepo paths.
+        depth_prefix = "../" * len(Path(rel).parts)
+        prefixes = (f"{depth_prefix}full-silicon/", f"{depth_prefix}fast-silicon/")
+        if any(p in text for p in prefixes):
             package_dir = posixpath.dirname(f"packages/{pkg}/{rel}")
-            text = _transform_markdown_links(
-                raw.decode("utf-8"),
-                sibling_prefix=sibling_prefix,
-                package_dir=package_dir,
-            )
+            for sibling_prefix in prefixes:
+                if sibling_prefix in text:
+                    new_text = _transform_markdown_links(
+                        text,
+                        sibling_prefix=sibling_prefix,
+                        package_dir=package_dir,
+                    )
+                    if new_text != text:
+                        text = new_text
+                        changed = True
+        # Keep monorepo READMEs aligned with the Full Silicon rename even before standalone siblings update.
+        for old, new in (
+            ("https://github.com/mikewolfd/fast-silicon", "https://github.com/mikewolfd/full-silicon"),
+            ("cd fast-silicon\n", "cd full-silicon\n"),
+            ("[`fast-silicon`](https://github.com/mikewolfd/full-silicon)", "[`Full Silicon`](https://github.com/mikewolfd/full-silicon)"),
+            ("[`fast-silicon` README]", "[`Full Silicon` README]"),
+        ):
+            if old in text:
+                text = text.replace(old, new)
+                changed = True
+        return text.encode("utf-8") if changed else raw
+    if pkg == "fast-shared" and rel == "pyproject.toml":
+        text = raw.decode("utf-8")
+        marker = 'fast-silicon-hw-check = "fast_shared.hw_check:main"\n'
+        if marker in text and 'full-silicon-hw-check = ' not in text:
+            text = text.replace(marker, _FULL_SILICON_SCRIPT_ALIASES + marker, 1)
             return text.encode("utf-8")
+        return raw
     if pkg != "fast-shared" and rel == "pyproject.toml":
         text = raw.decode("utf-8")
         text = text.replace(
