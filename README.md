@@ -7,8 +7,11 @@ Stock MLX runs the Metal GPU and leaves the 16-core Apple Neural Engine asleep. 
 **Full Silicon** turns the whole chip on—Metal GPU, 16-core ANE, CPU SIMD/AMX, and unified memory working concurrently—so the Mac already on your desk runs bulk embeddings, document OCR, schema-locked JSON extraction, decision scoring, 100K hybrid search, and 35B MoE pipelines 100% offline, with zero telemetry and a $0.00 API bill.
 
 <picture>
-  <img alt="Full Silicon 5-Workload Showcase Pareto Frontier (Accuracy vs. Throughput, bubble = 4-bucket Peak GB) versus unpatched stock MLX" src="docs/benchmarks/pareto_showcase.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme_ocr_dark.svg">
+  <img alt="Blind test on 2,490 pages: Full Silicon's modified Ovis 0.8B scores 57 out of 100 at 6.1 pages a minute, against 43 to 46 and 1.4 to 3.2 pages a minute for five rival models" src="docs/assets/readme_ocr_light.svg">
 </picture>
+
+From the pre-registered blind study in [Paper 8](research/08-gated-vlms-attention-hallucination/main.pdf). Every other result, losses included, is in the [benchmark ledger](docs/BENCHMARKS.md) and the [full showcase chart](docs/benchmarks/pareto_showcase.svg).
 
 ## Requirements
 

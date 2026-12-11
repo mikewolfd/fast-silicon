@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 352" width="920" height="352" role="img" aria-label="Blind test: Full Silicon reads documents 24 to 32 percent more accurately than five rival models and up to 4 times faster">
+<rect width="920" height="352" rx="10" fill="#0d1117" stroke="#3d444d"/>
+<text x="28" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#f0f6fc">Reads documents 24–32% more accurately than five rival models, and up to 4× faster</text>
+<text x="28" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9198a1">Six models, 2,490 real pages, one sealed blind test (Paper 8). Base M5 Mac. Higher is better.</text>
+<text x="278" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing=".06em" fill="#9198a1">ACCURACY, OUT OF 100</text>
+<text x="598" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing=".06em" fill="#9198a1">PAGES PER MINUTE</text>
+<text x="28" y="129" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">Full Silicon (modified Ovis 0.8B)</text>
+<rect x="278" y="119" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="119" width="237.5" height="12" rx="6" fill="#3fb950"/>
+<text x="538" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#3fb950">57</text>
+<rect x="598" y="119" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="119" width="187.7" height="12" rx="6" fill="#2e8f45"/>
+<text x="808" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#3fb950">6.1</text>
+<text x="28" y="163" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9198a1">LightOnOCR-2 1B</text>
+<rect x="278" y="153" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="153" width="191.7" height="12" rx="6" fill="#656c76"/>
+<text x="538" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">46</text>
+<rect x="598" y="153" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="153" width="52.3" height="12" rx="6" fill="#656c76"/>
+<text x="808" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">1.7</text>
+<text x="28" y="197" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9198a1">GLM-OCR 0.9B</text>
+<rect x="278" y="187" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="187" width="183.3" height="12" rx="6" fill="#656c76"/>
+<text x="538" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">44</text>
+<rect x="598" y="187" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="187" width="98.5" height="12" rx="6" fill="#656c76"/>
+<text x="808" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">3.2</text>
+<text x="28" y="231" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9198a1">Qwen3-VL 4B</text>
+<rect x="278" y="221" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="221" width="179.2" height="12" rx="6" fill="#656c76"/>
+<text x="538" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">43</text>
+<rect x="598" y="221" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="221" width="43.1" height="12" rx="6" fill="#656c76"/>
+<text x="808" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">1.4</text>
+<text x="28" y="265" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9198a1">Gemma 4 E2B</text>
+<rect x="278" y="255" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="255" width="179.2" height="12" rx="6" fill="#656c76"/>
+<text x="538" y="266" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">43</text>
+<rect x="598" y="255" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="255" width="76.9" height="12" rx="6" fill="#656c76"/>
+<text x="808" y="266" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">2.5</text>
+<text x="28" y="299" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9198a1">LightOnOCR-3 4B</text>
+<rect x="278" y="289" width="250" height="12" rx="6" fill="#21262d"/>
+<rect x="278" y="289" width="179.2" height="12" rx="6" fill="#656c76"/>
+<text x="538" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">43</text>
+<rect x="598" y="289" width="200" height="12" rx="6" fill="#21262d"/>
+<rect x="598" y="289" width="58.5" height="12" rx="6" fill="#656c76"/>
+<text x="808" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#f0f6fc">1.9</text>
+<text x="28" y="334" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#9198a1">Benchmarks: PureDocBench, olmOCR-bench, OmniDocBench, FinTabNet. Memory: 5.5 GB for ours, 6.4–13.5 GB for the rivals.</text>
+</svg>
