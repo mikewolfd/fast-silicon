@@ -660,7 +660,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
         <div class="section-header">
           <p class="section-kicker mono">Works With Your Tools</p>
           <h2>Keep the tools you already have.</h2>
-          <p>Full Silicon speaks the same language as OpenAI, Anthropic and Ollama. Point an app, script or agent at your Mac instead of the cloud, and keep working.</p>
+          <p>Full Silicon speaks the same language as OpenAI, Anthropic and Ollama. One command, <code>full-silicon serve</code>, starts a single local daemon for all of them. Point an app, script or agent at your Mac instead of the cloud, and keep working.</p>
         </div>
         <div class="office-grid">
           <div class="office"><h3>Apps built for Ollama</h3><p>Document chat, file search and note apps switch over with one setting, with the whole system working underneath.</p></div>
@@ -742,7 +742,8 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
         <div class="terminal-shell">
           <div class="terminal-tabs">
             <div class="tab-list" role="tablist" aria-label="Choose a starting job">
-              <button class="tab-btn" type="button" role="tab" data-tab="embed" aria-selected="true">Index documents</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="serve" aria-selected="true">Serve your tools</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="embed" aria-selected="false">Index documents</button>
               <button class="tab-btn" type="button" role="tab" data-tab="ocr" aria-selected="false">OCR a PDF</button>
               <button class="tab-btn" type="button" role="tab" data-tab="json" aria-selected="false">Extract JSON</button>
               <button class="tab-btn" type="button" role="tab" data-tab="cluster" aria-selected="false">Link two Macs</button>
@@ -944,6 +945,10 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
   renderReceipts("m5");
 
   const SNIPPETS = {
+    serve: {
+      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --python 3.13 --package fast-bge-small --inexact\nmake -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n# One daemon for your OpenAI, Anthropic and Ollama tools\n.venv/bin/full-silicon serve                 # http://127.0.0.1:8080/v1\n# For Ollama apps: .venv/bin/full-silicon serve --ollama-port   (port 11434)\n\n# From a second terminal:\ncurl http://127.0.0.1:8080/v1/embeddings -H \'Content-Type: application/json\' \\\n  -d \'{"model":"bge-small","input":["How does heat move through the ocean?"]}\'',
+      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">uv sync</span> --python 3.13 --package fast-bge-small --inexact\n<span class="code-cmd">make</span> -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n<span class="code-comment"># One daemon for your OpenAI, Anthropic and Ollama tools</span>\n.venv/bin/<span class="code-cmd">full-silicon serve</span>                 <span class="code-comment"># http://127.0.0.1:8080/v1</span>\n<span class="code-comment"># For Ollama apps: .venv/bin/full-silicon serve --ollama-port   (port 11434)</span>\n\n<span class="code-comment"># From a second terminal:</span>\n<span class="code-cmd">curl</span> http://127.0.0.1:8080/v1/embeddings -H \'Content-Type: application/json\' \\\n  -d \'{"model":"bge-small","input":["How does heat move through the ocean?"]}\''
+    },
     embed: {
       raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --python 3.13 --package fast-bge-small --inexact\nmake -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n# Runs your GPU + 16-core Neural Engine together (~150 MB weights)\n.venv/bin/python -c \'\nfrom fast_bge_small import FastBgeSmall\nengine = FastBgeSmall(default_mode="hetero")\nvectors = engine.encode_texts(["Ocean currents carry heat.", "A piano has 88 keys."])\nprint(vectors.shape)\n\'',
       html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">uv sync</span> --python 3.13 --package fast-bge-small --inexact\n<span class="code-cmd">make</span> -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n<span class="code-comment"># Runs your GPU + 16-core Neural Engine together (~150 MB weights)</span>\n.venv/bin/python -c \'\nfrom fast_bge_small import FastBgeSmall\nengine = FastBgeSmall(default_mode="hetero")\nvectors = engine.encode_texts(["Ocean currents carry heat.", "A piano has 88 keys."])\nprint(vectors.shape)\n\''
@@ -961,7 +966,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
       html: '<span class="code-comment"># Zero third-party deps — pure Python 3.12 stdlib</span>\n<span class="code-cmd">pip install</span> -e packages/fast-worker\n\n<span class="code-comment"># On Mac #1 (coordinator)</span>\nfast-worker up --bind 0.0.0.0 --port 7842 --token-file "$HOME/.config/fast-worker/token"\n\n<span class="code-comment"># On Mac #2 (joins over LAN or Tailscale — no inbound SSH needed)</span>\nfast-worker agent --coordinator http://&lt;mac1-ip&gt;:7842 --token-file "$HOME/.config/fast-worker/token"'
     }
   };
-  let curTab = "embed";
+  let curTab = "serve";
   const tabBtns = document.querySelectorAll("[data-tab]"), codeEl = document.getElementById("terminal-code"), copyBtn = document.getElementById("copy-snippet");
   function renderTab(k) { curTab = k; tabBtns.forEach(function (b) { b.setAttribute("aria-selected", b.getAttribute("data-tab") === k ? "true" : "false"); }); codeEl.innerHTML = SNIPPETS[k].html; }
   tabBtns.forEach(function (b) { b.addEventListener("click", function () { renderTab(b.getAttribute("data-tab")); }); });
@@ -969,7 +974,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
     const txt = SNIPPETS[curTab].raw, done = function () { copyBtn.textContent = "Copied"; setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done).catch(done); else done();
   });
-  renderTab("embed");
+  renderTab("serve");
 
   document.querySelectorAll("[data-tabs]").forEach(function (bar) {
     var btns = bar.querySelectorAll("[data-tab-target]");
