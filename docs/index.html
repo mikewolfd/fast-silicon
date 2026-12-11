@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Full Silicon — Your Mac is the cloud you've been renting.</title>
-  <meta name="description" content="Full Silicon turns the whole Apple Silicon chip on — Metal GPU, 16-core ANE, CPU SIMD, and unified memory working concurrently — for offline batch embeddings, PDF OCR, schema-locked JSON extraction, hybrid search, and 35B MoE pipelines.">
+  <meta name="description" content="Your Mac is the cloud you've been renting. Full Silicon wakes up every engine on Apple Silicon so your desk runs bulk embeddings, private PDF OCR, guaranteed-valid JSON extraction, and 35B models offline for $0.00.">
   <meta property="og:title" content="Full Silicon — Your Mac is the cloud you've been renting.">
-  <meta property="og:description" content="Turn your whole Apple Silicon chip on for offline batch ML: 763 docs/s embeddings, 4.1x offline OCR, clean B=128 / 32K batches, 35B MoE in 24 GB, and $0.00 API bills.">
+  <meta property="og:description" content="Index 1M documents in 22 minutes, OCR hard PDFs 4.1x faster without uploading a page, and run 35B models on a 24 GB Mac — 100% offline, MIT open source.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://mikewolfd.github.io/full-silicon/">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23121316'/%3E%3Crect x='5' y='5' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%23e06a38'/%3E%3Crect x='5' y='17' width='10' height='10' rx='2' fill='%232ead70'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3C/svg%3E">
@@ -31,11 +31,10 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#gap">The Gap</a>
-        <a href="#calculator">Calculator</a>
+        <a href="#replaces">What It Replaces</a>
+        <a href="#calculator">Try Your Workload</a>
         <a href="#proof">Receipts</a>
-        <a href="#stack">Stack</a>
-        <a href="#quickstart">Quickstart</a>
+        <a href="#quickstart">Start in 60s</a>
       </nav>
 
       <div class="nav-actions">
@@ -56,141 +55,205 @@
         <div class="hero-copy">
           <h1>Your Mac is the cloud you've been renting.</h1>
           <p class="hero-lead">
-            Stock MLX runs the Metal GPU and leaves the 16-core Neural Engine asleep. Core ML runs the Neural Engine and leaves the GPU idle.
-            <strong>Full Silicon</strong> turns the entire chip on—Metal GPU, 16-core ANE, CPU SIMD, and unified memory working concurrently—so the Mac already on your desk finishes bulk embeddings, document OCR, schema-locked JSON extraction, 100K hybrid search, and 35B MoE pipelines offline.
+            You already paid for a serious AI machine—then tried local chat tools, watched them crawl and freeze on real work, and went right back to paying per token.
+            <strong>You never hit the limit of your Mac.</strong> Normal tools only turn a fraction of the chip on.
           </p>
           <div class="btn-row">
-            <a class="btn btn-primary" href="#quickstart">Run on your Mac</a>
-            <a class="btn btn-secondary" href="#proof">Read the benchmark receipts</a>
-            <a class="btn btn-secondary" href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">View source (MIT) ↗</a>
+            <a class="btn btn-primary" href="#quickstart">Start in 60 seconds</a>
+            <a class="btn btn-secondary" href="#calculator">See what your Mac can finish</a>
           </div>
-          <div class="hero-meta mono">
-            <span>$0.00 / token</span>
-            <span>0 bytes uploaded</span>
-            <span>0 MiB swap</span>
-            <span>Verified on 24 GB M5 &amp; 48 GB M4 Pro</span>
+          <div class="hero-trust">
+            <span>100% offline</span>
+            <span>·</span>
+            <span>$0.00 per token</span>
+            <span>·</span>
+            <span>Zero data leaves your desk</span>
+            <span>·</span>
+            <span>MIT Open Source</span>
           </div>
         </div>
 
-        <!-- Interactive Die Reality Check -->
-        <div class="die-showcase" id="die-showcase" aria-label="Interactive Apple Silicon accelerator utilization comparison">
-          <div class="die-bar">
-            <div class="die-bar-label">
-              <span class="die-bar-title">Apple Silicon Die Reality Check</span>
-              <span id="die-chip-note" class="die-bar-sub mono">GPU + 16-core ANE + CPU SIMD + UMA Governor active</span>
+        <!-- Interactive Reality Flip -->
+        <div class="die-frame" id="shift" aria-label="Compare normal local Mac tools against Full Silicon">
+          <div class="die-header">
+            <div>
+              <div class="die-header-title">Why your Mac felt slow before</div>
+              <div id="die-sub" class="die-header-sub">Every engine on the chip works together—inside your Mac's RAM.</div>
             </div>
-            <div class="segmented" role="group" aria-label="Execution mode">
-              <button id="die-mode-stock" type="button" data-die-mode="stock" aria-pressed="false">Stock MLX / Local Chat</button>
-              <button id="die-mode-full" type="button" data-die-mode="full" aria-pressed="true">Full Silicon</button>
+            <div class="segmented" role="group" aria-label="Compare execution mode">
+              <button id="mode-before" type="button" data-die-mode="before" aria-pressed="false">What you tried before</button>
+              <button id="mode-full" type="button" data-die-mode="full" aria-pressed="true">Full Silicon</button>
             </div>
           </div>
 
           <div class="die-body">
-            <div class="die-package">
-              <div class="die-substrate">
-                <div class="die-engraving mono">
-                  <span>APPLE9 (M4 PRO) / APPLE10 NAX (M5)</span>
-                  <span>UNIFIED DIE</span>
+            <div class="die-visual">
+              <div class="die-well">
+                <div class="die-well-top mono">
+                  <span>INSIDE YOUR MAC</span>
+                  <span>4 ENGINES · 1 CHIP</span>
                 </div>
                 <div class="die-grid">
-                  <div class="die-block" id="die-block-gpu" data-state="active">
-                    <div class="die-block-top">
-                      <span class="die-block-name">Metal GPU</span>
-                      <span class="die-state mono">ACTIVE · PACKED</span>
+                  <div class="die-tile" id="tile-gpu" data-state="active">
+                    <div class="die-tile-top">
+                      <span class="die-tile-name">Graphics Engine (GPU)</span>
+                      <span class="die-tile-status mono">FULL BATCHES</span>
                     </div>
-                    <p class="die-block-desc">Longest sequences via zero-spill Metal 4 NAX kernels, QuaRot KV, and PrefixTree.</p>
+                    <p class="die-tile-desc">Processes long documents in tight, zero-waste batches with shared prompt memory.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
 
-                  <div class="die-block" id="die-block-ane" data-state="active">
-                    <div class="die-block-top">
-                      <span class="die-block-name">16-Core Neural Engine</span>
-                      <span class="die-state mono">ACTIVE · 16 CORES</span>
+                  <div class="die-tile" id="tile-ane" data-state="active">
+                    <div class="die-tile-top">
+                      <span class="die-tile-name">16-Core Neural Engine</span>
+                      <span class="die-tile-status mono">16 CORES AWAKE</span>
                     </div>
-                    <p class="die-block-desc">Shortest sequences and Laya critic scoring run concurrently on Core ML rings.</p>
+                    <p class="die-tile-desc">Runs shorter documents, OCR triage, and answer scoring at the same time.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
 
-                  <div class="die-block" id="die-block-cpu" data-state="active">
-                    <div class="die-block-top">
-                      <span class="die-block-name">CPU SIMD / AMX</span>
-                      <span class="die-state mono">ACTIVE · 0 GB GPU</span>
+                  <div class="die-tile" id="tile-cpu" data-state="active">
+                    <div class="die-tile-top">
+                      <span class="die-tile-name">CPU Vector Engines</span>
+                      <span class="die-tile-status mono">0.09 ms SEARCH</span>
                     </div>
-                    <p class="die-block-desc">10,928 QPS 100K hybrid search &amp; BM25 in C++17 NEON with zero GPU footprint.</p>
+                    <p class="die-tile-desc">Searches 100,000 documents without using a single byte of GPU memory.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
 
-                  <div class="die-block" id="die-block-uma" data-state="governed">
-                    <div class="die-block-top">
-                      <span class="die-block-name">Unified Memory (UMA)</span>
-                      <span class="die-state mono">0 MiB SWAP</span>
+                  <div class="die-tile" id="tile-mem" data-state="governed">
+                    <div class="die-tile-top">
+                      <span class="die-tile-name">Unified Memory</span>
+                      <span class="die-tile-status mono">ZERO SWAP</span>
                     </div>
-                    <p class="die-block-desc">FourBucketMemoryProbe + 4-bit KV hold B=128 / 32K under 80% wired UMA.</p>
+                    <p class="die-tile-desc">Holds 2× larger batches smoothly in RAM so your Mac stays quiet and responsive.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
                 </div>
               </div>
             </div>
 
-            <div class="die-telemetry">
+            <div class="die-outcome">
               <div>
-                <p id="die-verdict" class="die-verdict">
-                  Every accelerator on the die works concurrently inside an 80% wired-memory ceiling. The Mac already on your desk finishes the batch stack offline.
-                </p>
-                <div id="die-metrics" class="die-metrics"></div>
+                <p id="die-quote" class="die-quote"></p>
+                <div id="die-stats" class="die-stats"></div>
               </div>
-              <p id="die-footnote" class="die-footnote mono"></p>
+              <p id="die-foot" class="die-foot"></p>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ── THE GAP ──────────────────────────────────────────────────── -->
-    <section class="section" id="gap">
+    <!-- ── FIVE CLOUD BILLS YOU CAN CANCEL ──────────────────────────── -->
+    <section class="section" id="replaces">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">Why the old picture is out of date</p>
-          <h2>Local AI felt slow because everything you tried was built for chat.</h2>
+          <p class="section-kicker mono">What You Can Stop Renting Today</p>
+          <h2>Five cloud bills your desk can replace.</h2>
           <p>
-            Most teams tried an interactive Mac runner once, watched it crawl on a real batch or crash into swap, and went right back to paying cloud API bills per token. They never hit the hardware ceiling.
+            Not a toy chat wrapper. A complete offline production stack built for the bulk jobs teams actually pay API invoices for every month.
           </p>
         </div>
 
-        <div class="gap-grid">
-          <div class="gap-col">
-            <div class="gap-num mono">01 / DUAL ACCELERATORS</div>
-            <h3>Turn the whole die on.</h3>
-            <p>
-              Sort variable-length batches by token count: longest sequences route to packed Metal GPU kernels while shortest sequences stream concurrently through multifunction 16-core Core ML ANE rings—merged back in input order.
-            </p>
-          </div>
-          <div class="gap-col">
-            <div class="gap-num mono">02 / BATCH DISCIPLINE</div>
-            <h3>Built for 50,000 rows, not one prompt.</h3>
-            <p>
-              Shared system-prompt KV caches (<code>PrefixTree</code> / <code>Hydragen v2</code>), zero-padding sequence packing, 4-bit QuaRot KV, and <code>llguidance</code> grammar-enforced fast-forward decoding turn repeated ETL schemas into hardware-bound throughput.
-            </p>
-          </div>
-          <div class="gap-col">
-            <div class="gap-num mono">03 / ZERO-SWAP PHYSICS</div>
-            <h3>Every kernel audited down to the register.</h3>
-            <p>
-              A shrink-only AGX Mach-O register-spill ratchet locks <code>0 B</code> spills across hot kernels on Apple9 and Apple10 NAX, while four-bucket UMA accounting holds wired memory under 80% with <code>0 MiB</code> swap.
-            </p>
-          </div>
+        <div class="replace-list">
+          <article class="replace-row">
+            <div class="replace-idx mono">01</div>
+            <div>
+              <h3 class="replace-title">Bulk Search &amp; Embeddings</h3>
+              <p class="replace-hook">Stop paying per million tokens to index your own knowledge base—or renting a vector database for 100,000 docs.</p>
+            </div>
+            <div>
+              <p class="replace-proof">
+                <strong>Index 1,000,000 passages in 22 minutes</strong> on a 24 GB Mac (<code>9.5×</code> faster than stock Mac tools, identical accuracy). Then search 100,000 documents in <strong>under a tenth of a millisecond</strong> on pure CPU—leaving your GPU completely free.
+              </p>
+              <div class="replace-pkgs mono">
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-bge-small" target="_blank" rel="noopener">fast-bge-small</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-embeddinggemma-2" target="_blank" rel="noopener">fast-embeddinggemma-2</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-pplx" target="_blank" rel="noopener">fast-pplx</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-shared" target="_blank" rel="noopener">fast-shared</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="replace-row">
+            <div class="replace-idx mono">02</div>
+            <div>
+              <h3 class="replace-title">Private PDF &amp; Table OCR</h3>
+              <p class="replace-hook">Stop uploading contracts, medical charts, and financial filings to third-party OCR APIs.</p>
+            </div>
+            <div>
+              <p class="replace-proof">
+                Clean digital PDFs fly through at <strong>139–220 pages/sec</strong>. Messy scans, multi-column filings, and dense tables escalate automatically through Apple Vision and a local vision model—<strong>4.1× faster, 4 GB lighter, and more accurate</strong> than stock Mac vision runners.
+              </p>
+              <div class="replace-pkgs mono">
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-ocr" target="_blank" rel="noopener">fast-ocr</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="replace-row">
+            <div class="replace-idx mono">03</div>
+            <div>
+              <h3 class="replace-title">Guaranteed-Valid JSON Extraction</h3>
+              <p class="replace-hook">Turn 50,000 messy records into clean database rows—never a broken quote, never a retry bill.</p>
+            </div>
+            <div>
+              <p class="replace-proof">
+                Your system prompt and schema are cached once and shared across the entire batch. Grammar enforcement guarantees <strong>300/300 schema-valid outputs</strong> while doubling the batch size your Mac can hold without ever hitting disk swap.
+              </p>
+              <div class="replace-pkgs mono">
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gemma4" target="_blank" rel="noopener">fast-gemma4</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen3" target="_blank" rel="noopener">fast-qwen3</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="replace-row">
+            <div class="replace-idx mono">04</div>
+            <div>
+              <h3 class="replace-title">35B-Parameter Open Models</h3>
+              <p class="replace-hook">Run heavy MoE reasoning and extraction models on a MacBook—not a rented cloud GPU.</p>
+            </div>
+            <div>
+              <p class="replace-proof">
+                <strong>A 35-billion-parameter model fits inside a 24 GB Mac</strong> with zero swap (<code>18.9 GB</code> peak). On a 48 GB Mac, it clears all <strong>5 of 5 hard reasoning and tool suites</strong> in 17 minutes where stock tools time out after 30.
+              </p>
+              <div class="replace-pkgs mono">
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen4" target="_blank" rel="noopener">fast-qwen4</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gpt-oss" target="_blank" rel="noopener">fast-gpt-oss</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="replace-row">
+            <div class="replace-idx mono">05</div>
+            <div>
+              <h3 class="replace-title">Fact-Checking, Routing &amp; Multi-Mac Queues</h3>
+              <p class="replace-hook">Check answers for hallucinations locally—and link two Macs into a private cluster in two commands.</p>
+            </div>
+            <div>
+              <p class="replace-proof">
+                Score groundedness and route labels at <strong>228 items/sec</strong> on the Neural Engine. Have a second Mac on your desk or LAN? <code>fast-worker</code> turns them into a hardware-aware job queue with pure Python—no Docker, no Kubernetes, no ops team.
+              </p>
+              <div class="replace-pkgs mono">
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-decision-models" target="_blank" rel="noopener">fast-decision-models</a>
+                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-worker" target="_blank" rel="noopener">fast-worker</a>
+              </div>
+            </div>
+          </article>
         </div>
       </div>
     </section>
 
-    <!-- ── WORKLOAD CALCULATOR ──────────────────────────────────────── -->
+    <!-- ── INTERACTIVE WORKLOAD CALCULATOR ──────────────────────────── -->
     <section class="section" id="calculator">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">Test it on your own workload</p>
-          <h2>See how fast your Mac finishes the batch you're paying an API to run.</h2>
+          <p class="section-kicker mono">Try Your Own Numbers</p>
+          <h2>How fast does your Mac finish the batch you're paying an API to run?</h2>
           <p>
-            Every time estimate below is computed strictly from our published M5 and M4 Pro benchmark receipts—no speculative flops, no synthetic best-case padding.
+            Drag the sliders to match a real job. Every runtime is calculated directly from our measured M5 and M4 Pro benchmarks—zero guesswork.
           </p>
         </div>
 
@@ -198,267 +261,113 @@
           <div class="calc-controls">
             <div class="calc-top-row">
               <span class="slider-label">Your Mac</span>
-              <div class="segmented light-seg" role="group" aria-label="Mac hardware tier">
-                <button id="calc-m5" type="button" data-calc-machine="m5" aria-pressed="true">Base M5 · 24 GB</button>
-                <button id="calc-m4pro" type="button" data-calc-machine="m4pro" aria-pressed="false">M4 Pro · 48 GB</button>
+              <div class="segmented light-seg" role="group" aria-label="Select your Mac">
+                <button id="calc-m5" type="button" data-calc-mac="m5" aria-pressed="true">24 GB Mac (M5)</button>
+                <button id="calc-m4pro" type="button" data-calc-mac="m4pro" aria-pressed="false">48 GB Mac (M4 Pro)</button>
               </div>
             </div>
 
-            <div class="preset-row" aria-label="Workload presets">
-              <button class="preset-btn is-active" type="button" data-preset="rag">Nightly RAG Backfill</button>
-              <button class="preset-btn" type="button" data-preset="legal">Legal Discovery Corpus</button>
-              <button class="preset-btn" type="button" data-preset="archive">Gov / PDF Archive</button>
+            <div class="preset-row" aria-label="Real-world job presets">
+              <button class="preset-btn is-active" type="button" data-preset="docs">Index 1M company docs</button>
+              <button class="preset-btn" type="button" data-preset="legal">Legal discovery batch</button>
+              <button class="preset-btn" type="button" data-preset="archive">Scanned PDF archive</button>
             </div>
 
             <div class="slider-group">
               <div class="slider-head">
                 <label class="slider-label" for="slider-embed">Passages to embed</label>
-                <span id="val-embed" class="slider-val mono">500,000 passages</span>
+                <span id="val-embed" class="slider-val mono">1,000,000 passages</span>
               </div>
-              <input id="slider-embed" type="range" min="0" max="2000000" step="50000" value="500000">
-              <div id="sub-embed" class="slider-sub mono"></div>
+              <input id="slider-embed" type="range" min="0" max="2000000" step="50000" value="1000000">
+              <div id="sub-embed" class="slider-sub"></div>
             </div>
 
             <div class="slider-group">
               <div class="slider-head">
-                <label class="slider-label" for="slider-ocr">Hard mixed PDF pages to OCR</label>
-                <span id="val-ocr" class="slider-val mono">400 PDF pages</span>
+                <label class="slider-label" for="slider-ocr">Hard scanned PDF pages to OCR</label>
+                <span id="val-ocr" class="slider-val mono">200 hard PDF pages</span>
               </div>
-              <input id="slider-ocr" type="range" min="0" max="10000" step="100" value="400">
-              <div id="sub-ocr" class="slider-sub mono"></div>
+              <input id="slider-ocr" type="range" min="0" max="10000" step="100" value="200">
+              <div id="sub-ocr" class="slider-sub"></div>
             </div>
 
             <div class="slider-group">
               <div class="slider-head">
-                <label class="slider-label" for="slider-json">Schema-locked JSON extractions</label>
-                <span id="val-json" class="slider-val mono">10,000 JSON rows</span>
+                <label class="slider-label" for="slider-json">Structured JSON rows to extract</label>
+                <span id="val-json" class="slider-val mono">5,000 JSON rows</span>
               </div>
-              <input id="slider-json" type="range" min="0" max="100000" step="2500" value="10000">
-              <div id="sub-json" class="slider-sub mono"></div>
+              <input id="slider-json" type="range" min="0" max="100000" step="2500" value="5000">
+              <div id="sub-json" class="slider-sub"></div>
             </div>
           </div>
 
           <div class="calc-output">
-            <div>
-              <p class="calc-big-label mono">Cloud API bill on Full Silicon</p>
-              <p class="calc-big-num mono">$0.00</p>
-              <p class="calc-big-sub">100% offline on hardware you already own. Zero rate limits, zero data leaving your desk.</p>
+            <div class="calc-hero-pair">
+              <div>
+                <p class="calc-big-label mono">Total time on your desk</p>
+                <p id="calc-fs-total" class="calc-big-num mono">—</p>
+                <p id="calc-stock-compare" class="calc-big-sub"></p>
+              </div>
+              <div>
+                <p class="calc-big-label mono">Your API bill</p>
+                <p class="calc-big-num is-pass mono">$0.00</p>
+                <p class="calc-big-sub">0 bytes sent to any server</p>
+              </div>
             </div>
 
             <div class="calc-breakdown">
               <div class="calc-row">
-                <span class="calc-row-k">Embedding runtime</span>
-                <span id="calc-time-embed" class="calc-row-v mono">—</span>
+                <span class="calc-row-k">Embeddings</span>
+                <span id="calc-row-embed" class="calc-row-v mono">—</span>
               </div>
               <div class="calc-row">
-                <span class="calc-row-k">Mixed hard PDF OCR runtime</span>
-                <span id="calc-time-ocr" class="calc-row-v mono">—</span>
+                <span class="calc-row-k">Hard PDF OCR</span>
+                <span id="calc-row-ocr" class="calc-row-v mono">—</span>
               </div>
               <div class="calc-row">
-                <span class="calc-row-k">Schema-locked JSON runtime</span>
-                <span id="calc-time-json" class="calc-row-v mono">—</span>
+                <span class="calc-row-k">Schema-locked JSON</span>
+                <span id="calc-row-json" class="calc-row-v mono">—</span>
               </div>
               <div class="calc-row" style="padding-top:10px;border-top:1px solid var(--rule);">
-                <span class="calc-row-k"><strong>Combined wall-clock time</strong></span>
-                <span id="calc-time-total" class="calc-row-v mono">—</span>
-              </div>
-              <div class="calc-row">
-                <span class="calc-row-k">Peak unified memory</span>
-                <span id="calc-peak-mem" class="calc-row-v mono">—</span>
-              </div>
-              <div class="calc-row">
-                <span class="calc-row-k">Third-party data egress</span>
-                <span class="calc-row-v mono" style="color:var(--pass);">0 bytes</span>
+                <span class="calc-row-k">Mac stays responsive</span>
+                <span class="calc-row-v mono" style="color:var(--pass);">0 MiB disk swap</span>
               </div>
             </div>
 
-            <p class="calc-source mono">
-              Rates: BGE-small real-corpus Showcase W1 (763.1 M5 / 563.2 M4 Pro docs/s); 63-PDF mixed hard OCR (0.22 M5 / 0.18 M4 Pro pp/s; clean digital PDFs bypass at 139–220 pp/s); Gemma-4 E2B schema-valid JSON (10.5 docs/s @ B=128).
+            <p class="calc-source">
+              Computed strictly from measured Showcase throughputs: BGE-small (763 M5 / 563 M4 Pro docs/s), 63-PDF mixed hard OCR (0.22 M5 / 0.18 M4 Pro pp/s), and Gemma-4 schema-valid JSON (10.5 docs/s).
             </p>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ── VERIFIED BENCHMARKS ──────────────────────────────────────── -->
+    <!-- ── THE RECEIPTS ─────────────────────────────────────────────── -->
     <section class="section" id="proof">
       <div class="container">
         <div class="section-header">
           <p class="section-kicker mono">The Receipts</p>
-          <h2>Measured head-to-head against unpatched stock MLX.</h2>
+          <h2>We don't ask you to believe us. Check the measurements.</h2>
           <p>
-            Every figure runs locally with deterministic objective accuracy checks, four-bucket unified memory accounting, and strict quiescence via <code>make bench-showcase</code>. No hand-picked cherry prompts.
+            Every claim is verified locally against unpatched stock Apple Silicon tooling on public datasets, with exact accuracy checks and full memory accounting—reproducible with one command.
           </p>
         </div>
 
         <div class="bench-controls">
-          <div class="segmented light-seg" role="group" aria-label="Select Apple Silicon testbed">
-            <button id="bench-m5" type="button" data-bench-chip="m5" aria-pressed="true">Base M5 · 24 GB (Apple10 NAX)</button>
-            <button id="bench-m4pro" type="button" data-bench-chip="m4pro" aria-pressed="false">M4 Pro · 48 GB (Apple9)</button>
+          <div class="segmented light-seg" role="group" aria-label="Select tested Mac">
+            <button id="bench-m5" type="button" data-bench-chip="m5" aria-pressed="true">24 GB Base M5</button>
+            <button id="bench-m4pro" type="button" data-bench-chip="m4pro" aria-pressed="false">48 GB M4 Pro</button>
           </div>
-          <span id="bench-meta-note" class="bench-meta-note mono"></span>
+          <span id="bench-note" class="bench-meta-note"></span>
         </div>
 
         <div id="bench-list" class="bench-list"></div>
 
-        <div class="receipt-links">
-          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full benchmark ledger (BENCHMARKS.md) ↗</a>
-          <a href="https://github.com/mikewolfd/full-silicon/tree/main/docs/benchmarks/baselines" target="_blank" rel="noopener">Machine-readable JSON receipts ↗</a>
-          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Complete kernel &amp; codec inventory ↗</a>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── THE STACK ────────────────────────────────────────────────── -->
-    <section class="section" id="stack">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker mono">11 Packages · One Cohesive Workspace</p>
-          <h2>Every batch workload you normally farm out to an API.</h2>
-          <p>
-            Install one engine or the whole workspace. Individual packages keep their stable <code>fast-*</code> Python import names under the Full Silicon umbrella, and prebuilt Core ML bundles live on Hugging Face so you skip local compilation.
-          </p>
-        </div>
-
-        <div class="filter-strip" role="group" aria-label="Filter packages by workload">
-          <button class="filter-btn" type="button" data-filter="all" aria-pressed="true">All (11)</button>
-          <button class="filter-btn" type="button" data-filter="embed" aria-pressed="false">Embeddings &amp; Search</button>
-          <button class="filter-btn" type="button" data-filter="ocr" aria-pressed="false">OCR &amp; Vision</button>
-          <button class="filter-btn" type="button" data-filter="llm" aria-pressed="false">LLMs &amp; MoE</button>
-          <button class="filter-btn" type="button" data-filter="decision" aria-pressed="false">Decisions</button>
-          <button class="filter-btn" type="button" data-filter="runtime" aria-pressed="false">Runtime &amp; Queue</button>
-        </div>
-
-        <div class="stack-table-wrap">
-          <table class="stack-table">
-            <thead>
-              <tr>
-                <th>Package</th>
-                <th>Workload</th>
-                <th>Verified Capabilities</th>
-                <th>Download</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr data-lane="embed">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-bge-small" target="_blank" rel="noopener">fast-bge-small</a>
-                  <span class="pkg-lane">GPU + ANE</span>
-                </td>
-                <td>Short English passages</td>
-                <td class="pkg-spec">384d dense vectors; <strong>0.49 ms</strong> warm query (M4 Pro); <strong>763.1 docs/s</strong> on M5 (<strong>9.50x</strong> stock MLX) &amp; <strong>563.2 docs/s</strong> on M4 Pro.</td>
-                <td class="pkg-size mono">~0.15 GB</td>
-              </tr>
-              <tr data-lane="embed ocr">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-embeddinggemma-2" target="_blank" rel="noopener">fast-embeddinggemma-2</a>
-                  <span class="pkg-lane">GPU + ANE + SME</span>
-                </td>
-                <td>2K passages &amp; page images</td>
-                <td class="pkg-spec">Up to 2,048 tokens (128–768d); <strong>178.1 docs/s</strong> (<strong>3.87x</strong> stock) &amp; <code>0.9430</code> nDCG@10 on M5; <strong>16.2 img/s</strong> lazy vision.</td>
-                <td class="pkg-size mono">~0.65 GB</td>
-              </tr>
-              <tr data-lane="embed">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-pplx" target="_blank" rel="noopener">fast-pplx</a>
-                  <span class="pkg-lane">GPU + ANE hetero2</span>
-                </td>
-                <td>Contextual 4K–32K search</td>
-                <td class="pkg-spec">Contextual chunking lifts legal nDCG <code>0.359 → 0.703</code>; LongEmbed <strong>1.0000</strong> nDCG@10 (<strong>2.24x</strong> M5); clean <strong>B=128 / 32K</strong> capacity.</td>
-                <td class="pkg-size mono">~1.80 GB</td>
-              </tr>
-              <tr data-lane="ocr">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-ocr" target="_blank" rel="noopener">fast-ocr</a>
-                  <span class="pkg-lane">3-tier PDF / Vision / VLM</span>
-                </td>
-                <td>PDF Markdown &amp; tables</td>
-                <td class="pkg-spec">Native PDF bypass (<code>139–220 pp/s</code>) + Vision ANE + OvisOCR3 VLM; <strong>4.12x</strong> faster, <strong>-4.15 GB</strong>, <strong>+4.86 pp</strong> on 63 mixed docs.</td>
-                <td class="pkg-size mono">~1.1–2.6 GB</td>
-              </tr>
-              <tr data-lane="decision">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-decision-models" target="_blank" rel="noopener">fast-decision-models</a>
-                  <span class="pkg-lane">Pure ANE + GPU</span>
-                </td>
-                <td>Groundedness, routing &amp; judges</td>
-                <td class="pkg-spec">GenRM (<code>0.8993</code> RAGTruth AUROC), Laya-421M on ANE (<strong>228.6 q/s</strong> hetero, <code>12–25x</code> vs CoreAI), Kev-0.8B/4B, calibrated abstention.</td>
-                <td class="pkg-size mono">~1.60 GB</td>
-              </tr>
-              <tr data-lane="llm">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gemma4" target="_blank" rel="noopener">fast-gemma4</a>
-                  <span class="pkg-lane">Metal 4 + Early14 ANE</span>
-                </td>
-                <td>High-throughput 2B JSON &amp; QLoRA</td>
-                <td class="pkg-spec">Clean <strong>B=128 / 32K</strong> (avoids stock <code>B=64</code> swap cliff), <strong>300/300</strong> Cat-4 JSON, bounded thinking (<code>+25.96 pp</code> MMLU-Redux), packed QLoRA &amp; GRPO.</td>
-                <td class="pkg-size mono">~4.20 GB</td>
-              </tr>
-              <tr data-lane="llm">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen3" target="_blank" rel="noopener">fast-qwen3</a>
-                  <span class="pkg-lane">Hybrid GDN + QuaRot KV</span>
-                </td>
-                <td>4B/9B reasoning, tools &amp; 16K JSON</td>
-                <td class="pkg-spec">Clean <strong>B=128 / 16K</strong> (<strong>2x</strong> stock batch ceiling), 4-bit QuaRot KV, <strong>300/300</strong> 4B Cat-4 (<code>0.8925</code>), <code>K=4</code> MATH-500 <strong>0.86</strong>.</td>
-                <td class="pkg-size mono">~2.60 GB</td>
-              </tr>
-              <tr data-lane="llm">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen4" target="_blank" rel="noopener">fast-qwen4</a>
-                  <span class="pkg-lane">35B-A3B MoE + MTP</span>
-                </td>
-                <td>Sparse 35B MoE JSON, tools &amp; SSE</td>
-                <td class="pkg-spec"><strong>5/5</strong> <code>qwen4-hard</code> outcome suites PASS in <code>1,038 s</code> (vs stock <code>1,800 s</code> timeout); fits 24 GB M5 at <code>B=1</code> (<strong>18.91 GB</strong>, <code>0 MiB</code> swap).</td>
-                <td class="pkg-size mono">~20.0 GB</td>
-              </tr>
-              <tr data-lane="llm">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gpt-oss" target="_blank" rel="noopener">fast-gpt-oss</a>
-                  <span class="pkg-lane">Metal 4 MXFP4 MoE</span>
-                </td>
-                <td>Batch 20B MoE generation</td>
-                <td class="pkg-spec"><code>gpt-oss-20b</code> across 24–48 GB Macs: <strong>300/300</strong> Cat-4 (<code>12.67 GB</code> on M4 Pro), auto-clamped <code>B=16</code> in <code>13.8 GB</code> on 24 GB M5, rolling SSE.</td>
-                <td class="pkg-size mono">~12.0 GB</td>
-              </tr>
-              <tr data-lane="embed runtime">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-shared" target="_blank" rel="noopener">fast-shared</a>
-                  <span class="pkg-lane">macOS + Linux SIMD</span>
-                </td>
-                <td>Runtime, codecs &amp; 100K CPU search</td>
-                <td class="pkg-spec"><strong>10,928 QPS</strong> 100K×1024D hybrid search at <code>0.0 GB</code> GPU RAM (<code>1.0000</code> R@10), <code>.vpack v3</code>, <code>PrefixTree</code>, <code>E_8</code>/<code>L_5</code> lattices, spill guard.</td>
-                <td class="pkg-size mono">—</td>
-              </tr>
-              <tr data-lane="runtime">
-                <td>
-                  <a class="pkg-link mono" href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-worker" target="_blank" rel="noopener">fast-worker</a>
-                  <span class="pkg-lane">Pure Python stdlib</span>
-                </td>
-                <td>Multi-Mac &amp; Linux job scheduler</td>
-                <td class="pkg-spec">Zero MLX or third-party deps (<code>&lt; 10 ms</code> import), separate GPU/ANE/CPU/mem lanes, sub-2ms AGX quiescence, CoW bundle sync over LAN/Tailscale.</td>
-                <td class="pkg-size mono">—</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="dual-callout">
-          <div class="callout-panel">
-            <h3>Two Macs on your desk? Now they're a queue.</h3>
-            <p>
-              <code>fast-worker</code> runs on pure Python 3.12 stdlib with zero broker daemons. Schedule GPU, ANE, CPU, and memory-heavy jobs across 1-to-N Macs and Linux hosts with strict quiescence, dynamic priority knobs, and automatic legacy <code>flock</code> interop.
-            </p>
-            <a href="https://github.com/mikewolfd/full-silicon/blob/main/packages/fast-worker/README.md" target="_blank" rel="noopener">Explore fast-worker ↗</a>
-          </div>
-
-          <div class="callout-panel">
-            <h3>Backed by 8 open mathematical &amp; systems manuscripts.</h3>
-            <p>
-              The production kernels didn't come from guesswork. Inside <code>research/</code> sit 8 self-contained papers—including Lean 4 formalizations, zero-float <code>E_8</code>/<code>BW_16</code>/<code>L_5</code> lattice proofs, 32-byte KV deflation, and conformal risk control for OCR VLMs.
-            </p>
-            <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">Read Full Silicon Research ↗</a>
-          </div>
+        <div class="deep-links">
+          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full benchmark ledger ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/tree/main/docs/benchmarks/baselines" target="_blank" rel="noopener">Raw JSON receipts ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Under the hood: kernels &amp; codecs ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">8 open research papers ↗</a>
         </div>
       </div>
     </section>
@@ -467,20 +376,20 @@
     <section class="section" id="quickstart">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">60-Second Setup</p>
-          <h2>No account. No API key. Clone and run.</h2>
+          <p class="section-kicker mono">Start in 60 Seconds</p>
+          <h2>No account. No credit card. Clone and run.</h2>
           <p>
-            Pick a single package (~150 MB to start) or sync the whole workspace. Inference requires neither <code>torch</code> nor <code>transformers</code>.
+            Start with one 150 MB package or pull the full workspace. Everything runs locally on Python 3.12+ and <code>uv</code>—no PyTorch or Transformers needed for inference.
           </p>
         </div>
 
         <div class="terminal-shell">
           <div class="terminal-tabs">
-            <div class="tab-list" role="tablist" aria-label="Quickstart workflow">
-              <button class="tab-btn" type="button" role="tab" data-tab="embed" aria-selected="true">Embeddings (0.15 GB)</button>
-              <button class="tab-btn" type="button" role="tab" data-tab="ocr" aria-selected="false">Document OCR</button>
-              <button class="tab-btn" type="button" role="tab" data-tab="llm" aria-selected="false">35B MoE JSON</button>
-              <button class="tab-btn" type="button" role="tab" data-tab="worker" aria-selected="false">Multi-Mac Queue</button>
+            <div class="tab-list" role="tablist" aria-label="Choose a starting job">
+              <button class="tab-btn" type="button" role="tab" data-tab="embed" aria-selected="true">Index documents</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="ocr" aria-selected="false">OCR a PDF</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="json" aria-selected="false">Extract JSON</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="cluster" aria-selected="false">Link two Macs</button>
             </div>
             <button id="copy-snippet" class="copy-btn mono" type="button">Copy</button>
           </div>
@@ -489,34 +398,40 @@
       </div>
     </section>
 
-    <!-- ── HONEST LIMITS ────────────────────────────────────────────── -->
-    <section class="section" id="requirements">
+    <!-- ── HONEST BOUNDARIES ────────────────────────────────────────── -->
+    <section class="section" id="honesty">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">Plain-Spoken Engineering</p>
-          <h2>Hardware sizing &amp; trade-offs up front.</h2>
-          <p>
-            Real systems have boundaries. Here is exactly what fits, what needs more unified memory, and where standalone tools still win.
-          </p>
+          <p class="section-kicker mono">Plain English</p>
+          <h2>What you need—and what we won't pretend.</h2>
         </div>
 
-        <div class="limits-grid">
-          <div class="limit-item">
-            <h3>24 GB minimum for the full single-workload stack</h3>
-            <p>Verified continuously on 24 GB Base M5 and 48 GB M4 Pro (macOS 15+ for ANE runners; macOS 14+ for GPU-only MLX). Step up to 36–48 GB+ for multi-batch 35B MoE sweeps or multi-model co-residency.</p>
+        <div class="truth-grid">
+          <div class="truth-item">
+            <h3>A 24 GB+ Apple Silicon Mac</h3>
+            <p>24 GB unified memory runs the full single-workload stack (embeddings, OCR, JSON extraction, decision scoring, and 35B models). Step up to 36–48 GB if you run heavy multi-batch 35B sweeps.</p>
           </div>
-          <div class="limit-item">
-            <h3>Concurrent GPU + ANE trades RAM for throughput</h3>
-            <p>Running both accelerators concurrently uses more unified memory than a standalone 8-bit Core ML export (e.g. 3.43 GB vs 0.84 GB on EmbeddingGemma-2). Pass <code>mode="ane"</code> whenever minimal RAM beats speed.</p>
+          <div class="truth-item">
+            <h3>Built for batch work, not quick chat</h3>
+            <p>If you want a casual desktop chat app, <code>ollama</code> and <code>mlx-lm</code> are already great. Full Silicon is for turning piles of documents, PDFs, and rows into finished work at hardware speed.</p>
           </div>
-          <div class="limit-item">
-            <h3>Built for Apple Silicon — CPU layers cross-platform</h3>
-            <p>Metal GPU, Core ML ANE, and Apple Vision require Apple Silicon macOS. The C++17 SIMD retrieval stack (<code>fast-shared</code> AVX-512/AVX2/NEON) and <code>fast-worker</code> scheduler run natively on Linux x86_64/ARM64 as well.</p>
+          <div class="truth-item">
+            <h3>Speed vs. minimal RAM is your call</h3>
+            <p>Waking both GPU and Neural Engine uses more RAM than a single-engine export. Whenever you want the smallest possible footprint instead of peak speed, pass <code>mode="ane"</code>.</p>
           </div>
-          <div class="limit-item">
-            <h3>MIT-licensed code, 100% offline execution</h3>
-            <p>Zero telemetry, zero phone-home checks, zero vendor lock-in. After initial weight staging, disconnect your Wi-Fi and run through a million documents in peace.</p>
-          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── CLOSING CONVICTION ───────────────────────────────────────── -->
+    <section class="closing">
+      <div class="container closing-inner">
+        <p class="closing-quote">
+          The machine you need isn't in a data center in Virginia. It's six inches from your hands.
+        </p>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">Get Full Silicon on GitHub ↗</a>
+          <a class="btn btn-secondary" href="#quickstart">Copy the install command</a>
         </div>
       </div>
     </section>
@@ -536,14 +451,14 @@
           </svg>
           <span>Full Silicon</span>
         </div>
-        <p class="footer-quote">Your Mac is the cloud you've been renting.</p>
+        <p class="footer-note">MIT-licensed open source · Zero telemetry · 100% offline</p>
       </div>
 
       <div class="footer-links">
-        <a href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">Repository</a>
-        <a href="https://github.com/full-silicon" target="_blank" rel="noopener">Organization</a>
+        <a href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/full-silicon" target="_blank" rel="noopener">Org</a>
         <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a>
-        <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Inventory</a>
+        <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Architecture</a>
         <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">Research</a>
         <a href="https://github.com/mikewolfd/full-silicon/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
       </div>
