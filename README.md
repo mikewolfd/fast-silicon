@@ -21,6 +21,8 @@ From the pre-registered blind study in [Paper 8](research/08-gated-vlms-attentio
 
 ## Quickstart (`fast-bge-small`, ~0.15-0.35 GB prebuilt download)
 
+Fastest path: `make build && make serve`. It installs Full Silicon with the BGE-small starter model, then starts the [unified local server](#unified-local-server-full-silicon-serve) for your OpenAI, Anthropic and Ollama tools. Add models with `make build PACKAGES=bge-small,gemma4`. The manual steps are below.
+
 ```bash
 git clone https://github.com/mikewolfd/full-silicon
 cd full-silicon

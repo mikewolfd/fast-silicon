@@ -3,7 +3,23 @@ VENV ?= .venv
 PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
+.PHONY: build serve uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
+
+# Quickstart: `make build` installs Full Silicon plus the models in PACKAGES (comma-separated
+# setup_all names, default bge-small), then `make serve` starts the unified OpenAI/Anthropic/Ollama
+# daemon. Example: `make build PACKAGES=bge-small,gemma4` and `make serve SERVE_ARGS=--ollama-port`.
+PACKAGES ?= bge-small
+SERVE_ARGS ?=
+
+build:
+	@for pkg in $$(echo "$(PACKAGES)" | tr ',' ' '); do \
+		echo "==> Installing fast-$$pkg"; \
+		$(UV) sync --python 3.13 --package fast-$$pkg --inexact || exit 1; \
+	done
+	$(VENV)/bin/python scripts/setup_all.py --packages $(PACKAGES)
+
+serve:
+	$(VENV)/bin/full-silicon serve $(SERVE_ARGS)
 
 uv-sync:
 	$(UV) sync --extra dev
