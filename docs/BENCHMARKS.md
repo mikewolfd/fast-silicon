@@ -560,6 +560,13 @@ TMPDIR=/private/tmp make bench-showcase \
 TMPDIR=/private/tmp make bench-showcase \
   SHOWCASE_ARGS="--stock-mlx-only --refresh-stock-baseline --public-python /path/to/stock-mlx-venv/bin/python --pplx-mlx-path /path/to/pplx-context-mlx"
 
+# Recapture both M4 Pro W1 encoders and all four stock comparisons on the full corpus.
+.venv/bin/fast-worker run --profile bench --require 'chip=M4 Pro' -e TMPDIR=/private/tmp -- \
+  .venv/bin/python scripts/benchmark_hardest.py --showcase --workloads bulk_indexing \
+  --packages fast-bge-small,fast-embeddinggemma-2 --refresh-stock-baseline \
+  --public-python "$HOME/.cache/fast-silicon/stock-mlx-venv/bin/python" \
+  --json-out artifacts/w1_bge_emb2.json
+
 # Standing 100K x 1024D CPU Hybrid Search benchmark (0.0 GB GPU RAM, zero MLX import; also Linux x86_64/ARM64)
 TMPDIR=/private/tmp .venv/bin/python scripts/bench_cpu_hybrid_100k.py \
   --cpu-backend all --n-docs 100000 --dim 1024 --json-out artifacts/cpu_hybrid_100k.json
