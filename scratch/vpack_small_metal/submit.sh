@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+.venv/bin/fast-worker submit --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom --require "chip=$1" --mem-gb 4 --est-sec 45 --timeout-sec 180 --sync bundle --cwd "$PWD" --token-file "$HOME/.local/state/fast-worker/token" --label vpack-small-metal-${2:-run} --artifact result.json --bundle-include 'packages/fast-shared/src/fast_shared/**' --bundle-include 'packages/fast-shared/pyproject.toml' --bundle-include 'scratch/vpack_small_metal/*.py' -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e VECLIB_MAXIMUM_THREADS=4 -e PYTHONPATH=packages/fast-shared/src:. -- .venv/bin/python scratch/vpack_small_metal/${2:-run}.py

@@ -2136,12 +2136,12 @@ def _select_topk_indices_2d_metal(
     k: int,
     *,
     out_dtype: Any,
+    grouped9_pq4d_1024: bool = False,
 ) -> Any:
     """Select unsorted top-`k` indices along axis -1 of `[Q, N]` FP32 scores.
 
-    Routes qualifying batched shapes (`Q >= 16, N >= 8192` or `Q >= 64, N >= 2048`) to
-    single-launch `Hist11Exact` while strictly bypassing `Q == 1` (`B == 1`, Dead-End Row 58)
-    and CPU-only mode onto stock `mx.argpartition`.
+    Match the scalar partition's cutoff membership even when equal scores
+    span the shortlist boundary. Keep single queries on `mx.argpartition`.
     """
     n_rows = int(scores_2d.shape[0])
     n_cols = int(scores_2d.shape[-1])
@@ -2153,8 +2153,13 @@ def _select_topk_indices_2d_metal(
     if n_rows > 1 and not _cpu_only_env():
         from .topk_metal import hist11_fp16bin_topk_f32_metal, should_use_hist11_topk_metal  # noqa: PLC0415
 
-        if should_use_hist11_topk_metal(n_rows, n_cols, k_eff):
-            idx = hist11_fp16bin_topk_f32_metal(scores_2d, k=k_eff)
+        # Smaller batches only qualified on unfiltered PQ4D with grouped9
+        # refinement. Leave the shared selector thresholds unchanged.
+        short_batch = grouped9_pq4d_1024 and 8 <= n_rows < 16 and 65536 <= n_cols <= 131072 and k_eff == 128
+        if short_batch or should_use_hist11_topk_metal(n_rows, n_cols, k_eff):
+            idx = hist11_fp16bin_topk_f32_metal(
+                scores_2d, k=k_eff, force_metal=short_batch, stable_ties=True
+            )
             return idx if idx.dtype == out_dtype else idx.astype(out_dtype)
     return mx.argpartition(scores_2d, kth=-k_eff, axis=-1)[:, -k_eff:].astype(out_dtype)
 
@@ -4303,7 +4308,12 @@ class CompressedVPackIndex:
                     shortlist, stage1_mx = self._score_l5_split_r512_metal(mx, bufs, q_mx)
                 else:
                     stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
-                local_ids = _select_topk_indices_2d_metal(mx, stage1_mx, depth, out_dtype=mx.uint32)
+                local_ids = _select_topk_indices_2d_metal(
+                    mx, stage1_mx, depth, out_dtype=mx.uint32,
+                    grouped9_pq4d_1024=(
+                        self.codec == "pq4d_c16" and self.dim == 1024 and isinstance(packed, Grouped9)
+                    ),
+                )
                 cand_mx = local_ids if shortlist is None else mx.take_along_axis(shortlist, local_ids, axis=-1)
                 if packed is not None:
                     cand_sc_mx = packed.metal_scores(mx, q_mx, cand_mx)

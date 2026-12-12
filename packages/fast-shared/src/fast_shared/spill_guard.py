@@ -1459,6 +1459,13 @@ def check_registry_coverage(
     """Return sorted list of ``metal_kernel`` modules missing from the spill-guard registry."""
     discovered = discover_metal_kernel_modules(repo_root, packages=packages)
     reg = set(MODULE_COLLECTORS.keys() if registered_modules is None else registered_modules)
+    # These private codec builders are captured by the public vpack collector.
+    # List them explicitly so newly added modules still require registration.
+    if "fast_shared.vpack_compressed" in reg:
+        reg.update(
+            f"fast_shared._vpack_{codec}"
+            for codec in ("e8", "e8_encode_metal", "grouped9", "gw1b", "l5", "packed10", "pq4d")
+        )
     return sorted(m for m in discovered if m not in reg)
 
 
@@ -2814,19 +2821,20 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
 def _collect_fast_shared_topk_metal(ctx: _CollectorCtx) -> None:
     from fast_shared import topk_metal as tm
 
-    ctx.capture_one(
-        "hist11_fp16bin_topk_f32_1tg",
-        tm,
-        lambda: tm._build_hist11_fp16bin_topk_f32_kernel(),
-        hot_path="Hist11Exact Top-K",
-        t_metal="float",
-        buf_overrides={
-            "scores": "const device float*",
-            "complete": "const device int*",
-            "cfg": "const device int*",
-            "blocks": "device int*",
-        },
-    )
+    for stable in (False, True):
+        ctx.capture_one(
+            "hist11_fp16bin_topk_f32_1tg" + ("_stable" if stable else ""),
+            tm,
+            lambda stable=stable: tm._build_hist11_fp16bin_topk_f32_kernel(stable_ties=stable),
+            hot_path="Hist11Exact Top-K",
+            t_metal="float",
+            buf_overrides={
+                "scores": "const device float*",
+                "complete": "const device int*",
+                "cfg": "const device int*",
+                "blocks": "device int*",
+            },
+        )
 
 
 def _collect_fast_shared_subspace_adapter(ctx: _CollectorCtx) -> None:

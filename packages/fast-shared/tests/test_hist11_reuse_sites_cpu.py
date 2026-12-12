@@ -73,14 +73,19 @@ def test_vpack_compressed_keeps_zero_top_level_mlx_import_cpu() -> None:
 def test_vpack_select_topk_row58_bypass_and_gate_routing_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `vpack_compressed._select_topk_indices_2d_metal` strictly bypasses B==1..15 (Row 58)."""
+    """Only the qualified vpack shapes can opt in below 16 rows."""
     monkeypatch.delenv("FAST_SILICON_CPU_ONLY", raising=False)
     monkeypatch.setattr(tm, "_is_gpu_metal", lambda: True)
 
     calls: list[tuple[tuple[int, ...], int]] = []
     orig_fn = tm.hist11_fp16bin_topk_f32_metal
 
-    def _spy(scores: mx.array, complete: mx.array | None = None, *, k: int = 512, force_metal: bool = False) -> mx.array:
+    def _spy(
+        scores: mx.array, complete: mx.array | None = None, *, k: int = 512,
+        force_metal: bool = False, stable_ties: bool = False,
+    ) -> mx.array:
+        assert stable_ties
+        assert force_metal == (scores.shape[0] < 16)
         calls.append((tuple(int(d) for d in scores.shape), int(k)))
         # Execute exact CPU fallback since default device is mx.cpu in this unit test.
         return tm._argpartition_topk_fallback(
@@ -118,6 +123,17 @@ def test_vpack_select_topk_row58_bypass_and_gate_routing_cpu(
         assert got.shape == (b_rows, k_eff)
         assert got.dtype == dt
     assert calls == [((16, 8192), 64), ((64, 2048), 32)]
+
+    calls.clear()
+    for b, n, k, eligible in (
+        (1, 100000, 128, True), (7, 100000, 128, True), (8, 65535, 128, True),
+        (8, 65536, 128, True), (15, 131072, 128, True), (15, 131073, 128, True),
+        (8, 100000, 64, True), (8, 100000, 128, False),
+    ):
+        vc._select_topk_indices_2d_metal(
+            mx, mx.zeros((b, n)), k, out_dtype=mx.uint32, grouped9_pq4d_1024=eligible
+        )
+    assert calls == [((8, 65536), 128), ((15, 131072), 128)]
 
     # FAST_SILICON_CPU_ONLY=1 MUST strictly bypass Hist11Exact even on qualifying shapes
     calls.clear()

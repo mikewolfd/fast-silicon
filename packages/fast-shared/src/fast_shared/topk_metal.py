@@ -12,12 +12,13 @@ Design invariants:
   paired with exact 32-bit `ord32(float)` keys for boundary selection.
 - Zero-sync exact overflow handling:
   1. Constant-score boundary bin (`min_ord32 == max_ord32`, e.g. all-equal adversarial rows):
-     writes exact ties directly in Pass 2 (`O(N)`, zero sorting).
+     the default kernel emits ties in Pass 2. Stable selection scans from the last index.
   2. Non-constant boundary overflow (`n_bnd > 1024` and `min_ord32 != max_ord32`, e.g. >1024
      distinct scores clustered inside one FP16 bin or `> 65504`): runs an inline exact 3-pass
      11-bit/11-bit/10-bit MSB radix narrowing over `ord32` right inside threadgroup SRAM.
-- 100.00% bit-exact FP32 top-K equivalence with `mx.argpartition` (including `±inf`, `NaN`,
-  `-0.0/+0.0`, causal `-1` padding for `complete < k`, and exact tie semantics).
+- FP32 score selection handles `±inf`, `NaN`, `-0.0/+0.0` and causal `-1` padding.
+  The default treats equal scores as interchangeable. Vpack requests `stable_ties`
+  to retain the same document IDs as the tail of a stable ascending sort.
 """
 
 from __future__ import annotations
@@ -106,7 +107,7 @@ inline uint float_to_bin11_fp16(float x) {
 
 
 @lru_cache(maxsize=2)
-def _build_hist11_fp16bin_topk_f32_kernel():
+def _build_hist11_fp16bin_topk_f32_kernel(*, stable_ties: bool = False):
     source = """
     constexpr uint MAX_BND = 1024u;
     const uint tid = thread_position_in_threadgroup.x;  // 0..255
@@ -241,9 +242,11 @@ def _build_hist11_fp16bin_topk_f32_kernel():
                 } else {
                     loc_min_o = min(loc_min_o, o);
                     loc_max_o = max(loc_max_o, o);
-                    uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-                    if (pos < need_bnd) {
-                        out_row[n_strict + pos] = int(base + j);
+                    if (!stable_ties) {
+                        uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                        if (pos < need_bnd) {
+                            out_row[n_strict + pos] = int(base + j);
+                        }
                     }
                 }
             }
@@ -267,9 +270,11 @@ def _build_hist11_fp16bin_topk_f32_kernel():
             } else {
                 loc_min_o = min(loc_min_o, o);
                 loc_max_o = max(loc_max_o, o);
-                uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-                if (pos < need_bnd) {
-                    out_row[n_strict + pos] = int(idx);
+                if (!stable_ties) {
+                    uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                    if (pos < need_bnd) {
+                        out_row[n_strict + pos] = int(idx);
+                    }
                 }
             }
         }
@@ -302,7 +307,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
                 uint rank = 0u;
                 for (uint j = 0u; j < n_bnd; ++j) {
                     uint oj = tg_buf.bnd.ord[j];
-                    if (oj > my_o || (oj == my_o && tg_buf.bnd.idx[j] < my_id)) {
+                    if (oj > my_o || (oj == my_o && (stable_ties ? tg_buf.bnd.idx[j] > my_id : tg_buf.bnd.idx[j] < my_id))) {
                         rank += 1u;
                     }
                 }
@@ -327,7 +332,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
             atomic_fetch_max_explicit(&tg_bnd_max_o, smax, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
+        if (!stable_ties && atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
             == atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed)) {
             for (uint i = tid; i < need_bnd; i += 256u) {
                 out_row[n_strict + i] = tg_buf.bnd.idx[i];
@@ -353,7 +358,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
                     int i0 = tg_buf.bnd.idx[idx0];
                     int i1 = tg_buf.bnd.idx[idx1];
                     bool desc = ((idx0 & k_sz) == 0u);
-                    bool gt = (o0 > o1) || (o0 == o1 && i0 < i1);
+                    bool gt = (o0 > o1) || (o0 == o1 && (stable_ties ? i0 > i1 : i0 < i1));
                     if (desc ? (!gt) : gt) {
                         tg_buf.bnd.ord[idx0] = o1;
                         tg_buf.bnd.ord[idx1] = o0;
@@ -371,7 +376,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
     }
 
     // Constant-score overflow fast path: every item in b_thresh has identical FP32 bits.
-    if (atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
+    if (!stable_ties && atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
         == atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed)) return;
 
     // Exact MSB radix fallback over boundary bin [min_o, max_o] with vectorized float4 loads,
@@ -383,7 +388,10 @@ def _build_hist11_fp16bin_topk_f32_kernel():
         uint mn = atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed);
         uint mx_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
         uint df = mn ^ mx_o;
-        if ((df >> 10u) == 0u) {
+        if (df == 0u) {
+            pass_start = 3u;
+            prefix_val = mn;
+        } else if ((df >> 10u) == 0u) {
             pass_start = 2u;
             prefix_val = mn & 0xFFFFFC00u;
         } else if ((df >> 21u) == 0u) {
@@ -476,6 +484,22 @@ def _build_hist11_fp16bin_topk_f32_kernel():
 
     const uint n_bnd_gt = need_bnd - need_rem;
     const uint mx_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
+    if (stable_ties) {
+        // Oversized boundary. Reserve the tail for the highest indices tied at
+        // the exact cutoff. A single SIMD group can stop as soon as it fills
+        // those slots, independent of the order in which threads reach them.
+        if (sg == 0u) {
+            uint written = 0u;
+            for (uint end = scan_lim; end > 0u && written < need_rem; end -= min(end, 32u)) {
+                uint idx = end - 1u - lane;
+                uint hit = lane < end && float_to_ord32(row_sc[idx]) == prefix_val;
+                uint pos = written + simd_prefix_exclusive_sum(hit);
+                if (hit && pos < need_rem) out_row[topk - need_rem + pos] = int(idx);
+                written += simd_sum(hit);
+            }
+        }
+        if (n_bnd_gt == 0u) return;
+    }
     for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
         float4 v4 = _load_f4(row_sc + base);
         #pragma clang loop unroll(disable)
@@ -484,7 +508,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
             if (o > prefix_val && o <= mx_o) {
                 uint pos = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
                 if (pos < n_bnd_gt) out_row[n_strict + pos] = int(base + j);
-            } else if (o == prefix_val) {
+            } else if (!stable_ties && o == prefix_val) {
                 uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
                 if (pos < need_rem) out_row[n_strict + n_bnd_gt + pos] = int(base + j);
             }
@@ -496,18 +520,18 @@ def _build_hist11_fp16bin_topk_f32_kernel():
         if (o > prefix_val && o <= mx_o) {
             uint pos = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
             if (pos < n_bnd_gt) out_row[n_strict + pos] = int(idx);
-        } else if (o == prefix_val) {
+        } else if (!stable_ties && o == prefix_val) {
             uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
             if (pos < need_rem) out_row[n_strict + n_bnd_gt + pos] = int(idx);
         }
     }
     """
     return mx.fast.metal_kernel(
-        name="fast_shared_hist11_fp16bin_topk_f32_1tg",
+        name="fast_shared_hist11_fp16bin_topk_f32_1tg" + ("_stable" if stable_ties else ""),
         input_names=["scores", "complete", "cfg"],
         output_names=["blocks"],
         header=_HIST11_METAL_HEADER,
-        source=source,
+        source=f"constexpr bool stable_ties = {str(stable_ties).lower()};\n" + source,
     )
 
 
@@ -562,11 +586,14 @@ def hist11_fp16bin_topk_f32_metal(
     *,
     k: int = 512,
     force_metal: bool = False,
+    stable_ties: bool = False,
 ) -> mx.array:
     """Select exact FP32 top-`k` block indices along the last axis of `scores` (`[..., N]`).
 
     Valid indices are restricted to `[0, min(N, complete))` per row; positions beyond `complete`
     are filled with `-1`. Falls back seamlessly to `mx.argpartition` on CPU or when `N <= k`.
+    On Metal, `stable_ties` selects the highest indices at an equal-score cutoff,
+    matching the last k positions of a stable ascending sort. Output order is unspecified.
     """
     if scores.ndim < 1:
         raise ValueError(f"scores must have at least 1 dimension, got shape {scores.shape}")
@@ -601,7 +628,7 @@ def hist11_fp16bin_topk_f32_metal(
     sc_2d = mx.contiguous(scores.reshape(n_rows, n).astype(mx.float32))  # guard: allow-fp32
     comp_1d = mx.contiguous(comp_arr.reshape(n_rows))
     cfg = mx.array([kk], dtype=mx.uint32)
-    (blk,) = _build_hist11_fp16bin_topk_f32_kernel()(
+    (blk,) = _build_hist11_fp16bin_topk_f32_kernel(stable_ties=stable_ties)(
         inputs=[sc_2d, comp_1d, cfg],
         output_shapes=[(n_rows, kk)],
         output_dtypes=[mx.int32],
