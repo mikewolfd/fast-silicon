@@ -2686,6 +2686,7 @@ class StateStore:
             nodes,
             ts,
             policy=sched,
+            all_active_jobs=all_active_jobs,
         )
         return ClusterStatus(
             nodes=nodes,

@@ -4690,6 +4690,241 @@ def test_resolve_bundle_execution_python_modes_and_env_fs_sm9y(tmp_path: Path) -
     ) == (raw_cmd, raw_env)
 
 
+def test_headroom_bench_external_agx_conditional_eta_and_recovery_fs_5f9q(tmp_path: Path) -> None:
+    """fs-5f9q: sustained external GPU use with zero named contenders marks start ETA conditional and explains the 5% threshold."""
+    from fast_worker import cli
+    from fast_worker.models import (
+        BurdenState,
+        JobSpec,
+        JobState,
+        NodeCapabilities,
+        NodeTelemetry,
+        Profile,
+        QuiesceMode,
+    )
+    from fast_worker.protocol import ClusterStatus
+    from fast_worker.store import StateStore
+
+    m4_caps = NodeCapabilities(
+        os="Darwin",
+        arch="arm64",
+        chip_family="M4 Pro",
+        gpu_family="Apple9",
+        mem_gb=48.0,
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        gpu_cores=20,
+        ane_cores=16,
+    )
+    m5_caps = NodeCapabilities(
+        os="Darwin",
+        arch="arm64",
+        chip_family="M5",
+        gpu_family="Apple10",
+        mem_gb=24.0,
+        cpu_cores=10,
+        perf_cores=4,
+        eff_cores=6,
+        gpu_cores=10,
+        ane_cores=16,
+    )
+
+    store = StateStore(tmp_path / "fs_5f9q.db")
+    try:
+        # Sample 1: sustained 25% total GPU use, zero named contenders, no managed GPU job running.
+        store.register_node(
+            "m4-pro",
+            m4_caps,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=32.0,
+                idle_cpu_cores=12.0,
+                active_gpu_slots=0,
+                agx_util_pct=25.0,
+                external_contenders=0,
+                external_contender_summary=None,
+                sampled_at=100.0,
+            ),
+            now=100.0,
+        )
+        bench_spec = JobSpec.from_profile(
+            Profile.BENCH,
+            ["python", "bench.py"],
+            est_sec=120.0,
+            label="headroom-bench",
+        )
+        assert bench_spec.quiesce == QuiesceMode.HEADROOM
+        store.submit_job(bench_spec, job_id="bench-1", now=100.0)
+
+        # Admission is genuinely blocked on external GPU activity above the 5% threshold.
+        assert store.claim_next_job("m4-pro", now=101.0).job is None
+
+        st_busy = store.build_cluster_status(include_why=True, now=105.0)
+        rt_busy = ClusterStatus.from_dict(st_busy.to_dict())
+        assert rt_busy.etas["bench-1"] == {
+            "start_eta_sec": 0.0,
+            "done_eta_sec": 120.0,
+            "overrun_sec": 0.0,
+            "external_agx_util_pct": 25.0,
+            "external_agx_threshold_pct": 5.0,
+        }
+
+        rendered_plain = cli._format_status_text(rt_busy, include_why=False)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_plain
+        assert "start~+0s" not in rendered_plain
+
+        rendered_why = cli._format_status_text(rt_busy, include_why=True)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_why
+        assert (
+            "m4-pro: external_agx_util=25.0% "
+            "(total GPU use >=5% threshold, no named external contender)"
+        ) in rendered_why
+        assert "external_agx_busy(25.0%>=5.0%)" in rendered_why
+
+        # A second queued headroom benchmark behind bench-1 preserves its conditional queue offset.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench2.py"],
+                est_sec=180.0,
+                label="headroom-bench-2",
+            ),
+            job_id="bench-2",
+            now=106.0,
+        )
+        st_two = store.build_cluster_status(include_why=False, now=107.0)
+        rendered_two = cli._format_status_text(st_two, include_why=False)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_two
+        assert "start~? (+2m after GPU<5%, now 25.0%) / run~3m" in rendered_two
+        store.cancel_job("bench-2", now=108.0)
+
+        # A strict benchmark also gets conditional ETA when blocked on external GPU use.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict.py"],
+                quiesce="strict",
+                est_sec=90.0,
+                priority=-1,
+                label="strict-bench",
+            ),
+            job_id="bench-strict",
+            now=109.0,
+        )
+        st_strict = store.build_cluster_status(include_why=False, now=110.0)
+        assert st_strict.etas["bench-strict"]["external_agx_util_pct"] == 25.0
+        assert st_strict.etas["bench-strict"]["external_agx_threshold_pct"] == 5.0
+        assert (
+            "start~? (waiting for GPU<5%, now 25.0%) / run~1.5m"
+            in cli._format_status_text(st_strict, include_why=False)
+        )
+        store.cancel_job("bench-strict", now=111.0)
+
+        # Adding an idle M5 node unblocks unpinned bench-1 (ordinary ETA), while an M4-pinned
+        # headroom benchmark stays conditional because all capable nodes are above 5% GPU use.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench_m4.py"],
+                est_sec=60.0,
+                require={"chip": "M4 Pro"},
+                label="m4-pinned-bench",
+            ),
+            job_id="bench-m4",
+            now=112.0,
+        )
+        store.register_node(
+            "m5-base",
+            m5_caps,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=18.0,
+                idle_cpu_cores=8.0,
+                active_gpu_slots=0,
+                agx_util_pct=1.0,
+                external_contenders=0,
+                sampled_at=113.0,
+            ),
+            now=113.0,
+        )
+        st_multi = store.build_cluster_status(include_why=False, now=114.0)
+        assert "external_agx_util_pct" not in st_multi.etas["bench-1"]
+        assert st_multi.etas["bench-m4"]["external_agx_util_pct"] == 25.0
+        assert st_multi.etas["bench-m4"]["external_agx_threshold_pct"] == 5.0
+        store.cancel_job("bench-m4", now=115.0)
+        store.update_node_config("m5-base", {"drain": True}, now=116.0)
+
+        # Sample 2: GPU utilization drops below the 5% threshold -> restores ordinary queue estimate.
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=32.0,
+                idle_cpu_cores=12.0,
+                active_gpu_slots=0,
+                agx_util_pct=2.0,
+                external_contenders=0,
+                external_contender_summary=None,
+                sampled_at=120.0,
+            ),
+            now=120.0,
+        )
+        st_clear = store.build_cluster_status(include_why=True, now=121.0)
+        assert st_clear.etas["bench-1"] == {
+            "start_eta_sec": 0.0,
+            "done_eta_sec": 120.0,
+            "overrun_sec": 0.0,
+        }
+        rendered_clear = cli._format_status_text(st_clear, include_why=True)
+        assert "start~+0s / done~+2m" in rendered_clear
+        assert "start~?" not in rendered_clear
+        assert "external_agx_util=" not in rendered_clear
+        assert "best_node=m4-pro" in rendered_clear
+
+        # Claiming bench-1 starts it cleanly; once a managed GPU job is running (even at 85% GPU),
+        # a newly queued headroom benchmark shows the ordinary managed queue ETA, not external GPU wait.
+        claimed = store.claim_next_job("m4-pro", now=122.0)
+        assert claimed.job is not None and claimed.job.job_id == "bench-1"
+        assert claimed.job.state == JobState.RUNNING
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=24.0,
+                idle_cpu_cores=10.0,
+                active_jobs=1,
+                active_gpu_slots=1,
+                agx_util_pct=85.0,
+                external_contenders=0,
+                sampled_at=142.0,
+            ),
+            now=142.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench_after.py"],
+                est_sec=60.0,
+                label="bench-after-managed",
+            ),
+            job_id="bench-after",
+            now=142.0,
+        )
+        st_managed = store.build_cluster_status(include_why=False, now=142.0)
+        assert st_managed.etas["bench-after"] == {
+            "start_eta_sec": 100.0,
+            "done_eta_sec": 160.0,
+            "overrun_sec": 0.0,
+        }
+        rendered_managed = cli._format_status_text(st_managed, include_why=False)
+        assert "start~+1.7m / done~+2.7m" in rendered_managed
+        assert "start~?" not in rendered_managed
+    finally:
+        store.close()
+
+
+
 
 
 

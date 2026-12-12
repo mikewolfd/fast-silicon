@@ -986,9 +986,27 @@ def _format_job_eta_live(
     if state_str == "queued":
         parts: list[str] = []
         if eta:
-            start_s = _format_compact_duration(float(eta.get("start_eta_sec", 0.0)))
-            done_s = _format_compact_duration(float(eta.get("done_eta_sec", 0.0)))
-            parts.append(f"start~+{start_s} / done~+{done_s}")
+            ext_agx_util = eta.get("external_agx_util_pct")
+            ext_agx_thresh = eta.get("external_agx_threshold_pct")
+            start_val = float(eta.get("start_eta_sec", 0.0))
+            done_val = float(eta.get("done_eta_sec", 0.0))
+            if ext_agx_util is not None and ext_agx_thresh is not None:
+                thresh_s = f"{float(ext_agx_thresh):g}%"
+                util_s = f"{float(ext_agx_util):.1f}%"
+                run_s = _format_compact_duration(max(0.0, done_val - start_val))
+                if start_val > 0.0:
+                    start_s = _format_compact_duration(start_val)
+                    parts.append(
+                        f"start~? (+{start_s} after GPU<{thresh_s}, now {util_s}) / run~{run_s}"
+                    )
+                else:
+                    parts.append(
+                        f"start~? (waiting for GPU<{thresh_s}, now {util_s}) / run~{run_s}"
+                    )
+            else:
+                start_s = _format_compact_duration(start_val)
+                done_s = _format_compact_duration(done_val)
+                parts.append(f"start~+{start_s} / done~+{done_s}")
         fail_reason = getattr(job, "failure_reason", None)
         if isinstance(fail_reason, str) and fail_reason.strip():
             last_probe_at = getattr(job, "last_probe_at", None)
@@ -1163,6 +1181,9 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         ]
     )
     if include_why:
+        from .scheduler import STRICT_MAX_AGX_UTIL_PCT
+
+        agx_threshold = float(STRICT_MAX_AGX_UTIL_PCT)
         contention_notes: list[str] = []
         for n in st.nodes:
             tel = n.telemetry
@@ -1192,9 +1213,18 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
             if (
                 active_gpu_slots == 0
                 and agx_util is not None
-                and float(agx_util) >= 5.0
+                and float(agx_util) >= agx_threshold
             ):
-                parts.append(f"external_agx_util={float(agx_util):.1f}%")
+                if ext_cnt == 0 and not ext_summary:
+                    parts.append(
+                        f"external_agx_util={float(agx_util):.1f}% "
+                        f"(total GPU use >={agx_threshold:g}% threshold, no named external contender)"
+                    )
+                else:
+                    parts.append(
+                        f"external_agx_util={float(agx_util):.1f}% "
+                        f"(total GPU use >={agx_threshold:g}% threshold)"
+                    )
             if ext_cnt > 0 or ext_summary:
                 c_part = f"external_contenders={ext_cnt}"
                 if ext_summary:

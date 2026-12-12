@@ -636,7 +636,10 @@ class BoPFAgedSJFPolicy:
                 and not active_gpu
                 and agx_util >= STRICT_MAX_AGX_UTIL_PCT
             ):
-                return AdmissionDecision(False, f"external_agx_busy({agx_util:.1f}%)")
+                return AdmissionDecision(
+                    False,
+                    f"external_agx_busy({agx_util:.1f}%>={STRICT_MAX_AGX_UTIL_PCT:.1f}%)",
+                )
 
         if is_strict:
             eff_max_strict_wait = (
@@ -1668,6 +1671,50 @@ class BoPFAgedSJFPolicy:
         return [entry for _, entry in scored_entries]
 
 
+_EXTERNAL_AGX_BLOCK_PREFIXES: tuple[str, ...] = (
+    "external_agx_busy(",
+    "strict_external_agx_busy(",
+    "strict_agx_busy(",
+)
+
+
+def _external_gpu_gate_for_job(
+    sched: SchedulingPolicy,
+    job: JobRecord,
+    queue: QueueConfig,
+    online_nodes: Sequence[NodeRecord],
+    active_by_node: Mapping[str, Sequence[JobRecord]],
+    now: float,
+) -> tuple[float, float] | None:
+    """Return ``(measured_agx_pct, threshold_pct)`` when all capable online nodes
+    block ``job`` solely on external GPU activity above ``STRICT_MAX_AGX_UTIL_PCT``.
+    """
+    if job.workload_class not in GPU_WORKLOAD_CLASSES:
+        return None
+    capable_nodes = [
+        node for node in online_nodes if sched.matches_capabilities(node, job)[0]
+    ]
+    if not capable_nodes:
+        return None
+
+    blocked_utils: list[float] = []
+    for node in capable_nodes:
+        if int(getattr(node.telemetry, "active_gpu_slots", 0) or 0) > 0:
+            return None
+        node_active = active_by_node.get(node.node_id, ())
+        dec = sched.can_node_admit(node, queue, job, node_active, now=now)
+        if dec.admitted or not dec.reason.startswith(_EXTERNAL_AGX_BLOCK_PREFIXES):
+            return None
+        agx_util = (
+            float(node.telemetry.agx_util_pct)
+            if node.telemetry.agx_util_pct is not None
+            else STRICT_MAX_AGX_UTIL_PCT
+        )
+        blocked_utils.append(agx_util)
+
+    return round(min(blocked_utils), 1), float(STRICT_MAX_AGX_UTIL_PCT)
+
+
 def estimate_queue_etas(
     jobs: Sequence[JobRecord],
     queues: Mapping[str, QueueConfig],
@@ -1675,11 +1722,15 @@ def estimate_queue_etas(
     now: float,
     *,
     policy: SchedulingPolicy | None = None,
+    all_active_jobs: Sequence[JobRecord] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Estimate start/completion ETAs and running overruns for active and queued jobs.
 
     Returns ``{job_id: {"start_eta_sec": float, "done_eta_sec": float, "overrun_sec": float}}``
-    for every active (``running`` / ``claimed``) and ``queued`` job.
+    for every active (``running`` / ``claimed``) and ``queued`` job. When a queued GPU job is
+    gated on external GPU utilization across all capable online nodes, also includes
+    ``external_agx_util_pct`` and ``external_agx_threshold_pct`` so status views mark the
+    start time as conditional instead of reporting a bare ``start~+0s``.
     """
     import heapq
 
@@ -1689,12 +1740,21 @@ def estimate_queue_etas(
     running_by_queue: dict[str, list[JobRecord]] = {}
     queued_by_queue: dict[str, list[JobRecord]] = {}
     all_queues: set[str] = set()
+    active_by_node: dict[str, list[JobRecord]] = {}
+
+    if all_active_jobs is not None:
+        for aj in all_active_jobs:
+            state_str = str(aj.state)
+            if (aj.state == JobState.RUNNING or state_str == "claimed") and aj.node_id:
+                active_by_node.setdefault(aj.node_id, []).append(aj)
 
     for job in jobs:
         state_str = str(job.state)
         if job.state == JobState.RUNNING or state_str == "claimed":
             running_by_queue.setdefault(job.queue, []).append(job)
             all_queues.add(job.queue)
+            if all_active_jobs is None and job.node_id:
+                active_by_node.setdefault(job.node_id, []).append(job)
         elif job.state == JobState.QUEUED:
             queued_by_queue.setdefault(job.queue, []).append(job)
             all_queues.add(job.queue)
@@ -1784,10 +1844,22 @@ def estimate_queue_etas(
             est = max(0.0, float(qjob.est_sec))
             done_eta = start_eta + est
             heapq.heappush(slot_heap, done_eta)
-            etas[qjob.job_id] = {
+            eta_entry: dict[str, float] = {
                 "start_eta_sec": round(start_eta, 3),
                 "done_eta_sec": round(done_eta, 3),
                 "overrun_sec": 0.0,
             }
+            ext_gpu_gate = _external_gpu_gate_for_job(
+                sched,
+                qjob,
+                q_cfg,
+                online_nodes,
+                active_by_node,
+                now_ts,
+            )
+            if ext_gpu_gate is not None:
+                eta_entry["external_agx_util_pct"] = ext_gpu_gate[0]
+                eta_entry["external_agx_threshold_pct"] = ext_gpu_gate[1]
+            etas[qjob.job_id] = eta_entry
 
     return etas
