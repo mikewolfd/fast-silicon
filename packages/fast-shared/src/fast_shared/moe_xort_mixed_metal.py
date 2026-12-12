@@ -394,6 +394,11 @@ def _metal_active(mx: Any | None = None) -> bool:
     return _METAL_AVAILABLE and mx.default_device() == mx.gpu
 
 
+def supports_windowed_xort_prefill(mx: Any) -> bool:
+    """Only the M4 Pro Metal path has end-to-end parity and timing coverage."""
+    return _metal_active(mx) and mx.device_info().get("device_name") == "Apple M4 Pro"
+
+
 def _dtype_tag(mx: Any, dtype: Any) -> str:
     if _DTYPE_TAG_MAP is not None:
         tag = _DTYPE_TAG_MAP.get(dtype)
@@ -1568,6 +1573,76 @@ def _launch_omx_fused_gu_act_metal(
     return out_flat
 
 
+def _get_four_token_prefill_kernel(mx: Any) -> Any:
+    """Compute four routed tokens by four weight rows using the MLX GEMV reduction order."""
+    key = ("four_token_prefill",)
+    if key not in _OMX_QMV_KERNELS:
+        _OMX_QMV_KERNELS[key] = mx.fast.metal_kernel(
+            name="omx_xort_prefill_4x4",
+            input_names=["x", "weights", "lhs", "groups", "params"],
+            output_names=["out"],
+            source="""
+                uint lane = thread_index_in_simdgroup;
+                uint row = (thread_position_in_grid.x / 32u) * 4u;
+                uint group = thread_position_in_grid.y * 3u;
+                uint first = groups[group], end = groups[group + 1], expert = groups[group + 2];
+                uint N = params[0];
+                constexpr uint K = 2880;
+                float acc[4][4] = {};
+                uint token[4];
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; ++t) token[t] = lhs[min(first + t, end - 1u)];
+
+                // Each lane takes four consecutive inputs, then advances one SIMD group.
+                // Keep its fused adds and the final shuffle tree in the same order as GEMV.
+                for (uint k = lane * 4u; k < K; k += 128u) {
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; ++j) {
+                        float value[4];
+                        #pragma clang loop unroll(full)
+                        for (uint t = 0; t < 4; ++t)
+                            value[t] = float(x[size_t(token[t]) * K + k + j]);
+                        #pragma clang loop unroll(full)
+                        for (uint r = 0; r < 4; ++r) {
+                            float w = float(weights[(size_t(expert) * N + row + r) * K + k + j]);
+                            #pragma clang loop unroll(full)
+                            for (uint t = 0; t < 4; ++t) acc[t][r] = fma(value[t], w, acc[t][r]);
+                        }
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; ++t) {
+                    #pragma clang loop unroll(full)
+                    for (uint r = 0; r < 4; ++r) {
+                        float a = acc[t][r];
+                        for (ushort s = 16; s > 0; s >>= 1) a += simd_shuffle_down(a, s);
+                        if (lane == 0 && first + t < end)
+                            out[size_t(first + t) * N + row + r] = half(a);
+                    }
+                }
+            """,
+        )
+    return _OMX_QMV_KERNELS[key]
+
+
+def _four_token_prefill(mx: Any, x: Any, weights: Any, lhs: Any, counts: np.ndarray) -> Any:
+    """Group up to four sorted assignments per expert, including the last partial group."""
+    ends = np.cumsum(counts)
+    tiles = (counts + 3) // 4
+    expert = np.repeat(np.arange(counts.size), tiles)
+    tile_in_expert = np.arange(expert.size) - np.repeat(np.cumsum(tiles) - tiles, tiles)
+    first = (ends - counts)[expert] + 4 * tile_in_expert
+    groups = mx.array(np.column_stack((first, ends[expert], expert)), dtype=mx.uint32)
+    n = int(weights.shape[1])
+    return _get_four_token_prefill_kernel(mx)(
+        inputs=[x, weights, lhs, groups, _get_u32_params(mx, n)],
+        grid=(n // 4 * 32, int(expert.size), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(int(lhs.size), n)],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
 def _cold_xort_chunked_active_prefill(
     mx: Any,
     x_2d: Any,
@@ -1582,6 +1657,7 @@ def _cold_xort_chunked_active_prefill(
     min_toks_per_expert: int,
     max_dequant_bytes: int,
     dequant_dtype: Any | None = None,
+    dense_tasks: np.ndarray | None = None,
 ) -> Any:
     """Memory-bounded (`<= max_dequant_bytes <= 512 MiB`) active-expert-only XORT prefill.
 
@@ -1620,14 +1696,18 @@ def _cold_xort_chunked_active_prefill(
 
     # GPU path: inspect active cold experts from sorted `cold_rhs_sorted`
     rhs_np = np.asarray(cold_rhs_sorted, dtype=np.int32)  # guard: allow-sync
-    uniq_e, starts, counts = np.unique(rhs_np, return_index=True, return_counts=True)
-
-    sparse_mask = counts < int(min_toks_per_expert)
-    dense_indices = np.flatnonzero(~sparse_mask)
-    sparse_indices = np.flatnonzero(sparse_mask)
-
-    # Fast single-launch path if every active cold expert is sparse
-    if dense_indices.size == 0:
+    windowed_prefill = dense_tasks is not None
+    if dense_tasks is None:
+        _, inverse, counts = np.unique(rhs_np, return_inverse=True, return_counts=True)
+        dense_tasks = counts[inverse] >= min_toks_per_expert
+    four_token_prefill = (
+        windowed_prefill and eff_dt == mx.float16 and L == 12 and k_dim == 2880
+        and n_dim in (2880, 5760) and cold_packed.shape[0] == 32
+        and supports_windowed_xort_prefill(mx)
+    )
+    dense_pos = np.flatnonzero(dense_tasks)
+    sparse_pos = np.flatnonzero(~dense_tasks)
+    if not dense_pos.size:
         return _launch_omx_qmv_metal(
             mx,
             x_2d,
@@ -1656,13 +1736,8 @@ def _cold_xort_chunked_active_prefill(
     # sparse tasks into 1 QMV launch, then scatter/merge by task index!
     parts: list[tuple[np.ndarray, Any]] = []
 
-    if sparse_indices.size > 0:
-        sp_pos_list = [
-            np.arange(int(starts[i]), int(starts[i] + counts[i]), dtype=np.int32)
-            for i in sparse_indices
-        ]
-        sp_pos = np.concatenate(sp_pos_list)
-        sp_pos_mx = mx.array(sp_pos, dtype=mx.uint32)
+    if sparse_pos.size:
+        sp_pos_mx = mx.array(sparse_pos, dtype=mx.uint32)
         sp_y = _launch_omx_qmv_metal(
             mx,
             x_2d,
@@ -1680,37 +1755,40 @@ def _cold_xort_chunked_active_prefill(
             xort_meta=cold_meta,
             bias=None,
         )
-        parts.append((sp_pos, sp_y))
+        parts.append((sparse_pos, sp_y))
 
-    n_dense = int(dense_indices.size)
+    dense_eids, starts, counts = np.unique(rhs_np[dense_pos], return_index=True, return_counts=True)
+    n_dense = len(dense_eids)
     for c0 in range(0, n_dense, max_chunk_e):
         c1 = min(n_dense, c0 + max_chunk_e)
-        d_sel = dense_indices[c0:c1]
-        chunk_eids = uniq_e[d_sel]
-        chunk_pos = np.concatenate(
-            [np.arange(int(starts[i]), int(starts[i] + counts[i]), dtype=np.int32) for i in d_sel]
-        )
-        local_rhs_np = np.repeat(np.arange(len(d_sel), dtype=np.uint32), counts[d_sel])
+        chunk_eids = dense_eids[c0:c1]
+        stop = starts[c1 - 1] + counts[c1 - 1]
+        chunk_pos = dense_pos[starts[c0]:stop]
 
         eids_mx = mx.array(chunk_eids, dtype=mx.uint32)
         pos_mx = mx.array(chunk_pos, dtype=mx.uint32)
-        local_rhs_mx = mx.array(local_rhs_np, dtype=mx.uint32)
         local_lhs_mx = cold_lhs_sorted[pos_mx]
 
-        w_sub = dequantize_xor_trellis_metal(
-            cold_packed[eids_mx],
-            cold_meta[eids_mx],
-            K=k_dim,
-            L=L,
-            dtype=eff_dt,
-        )
-        y_sub = mx.gather_mm(
-            x_mm[:, None, :],
-            w_sub.swapaxes(-1, -2),
-            lhs_indices=local_lhs_mx,
-            rhs_indices=local_rhs_mx,
-            sorted_indices=True,
-        ).squeeze(-2)
+        if windowed_prefill:
+            w_sub = dequantize_xor_trellis_metal(
+                cold_packed, cold_meta, active_experts=eids_mx, K=k_dim, L=L, dtype=eff_dt,
+            )
+        else:
+            w_sub = dequantize_xor_trellis_metal(
+                cold_packed[eids_mx], cold_meta[eids_mx], K=k_dim, L=L, dtype=eff_dt,
+            )
+        if four_token_prefill:
+            y_sub = _four_token_prefill(mx, x_mm, w_sub, local_lhs_mx, counts[c0:c1])
+        else:
+            rhs = np.repeat(np.arange(c1 - c0, dtype=np.uint32), counts[c0:c1])
+            local_rhs_mx = mx.array(rhs, dtype=mx.uint32)
+            y_sub = mx.gather_mm(
+                x_mm[:, None, :],
+                w_sub.swapaxes(-1, -2),
+                lhs_indices=local_lhs_mx,
+                rhs_indices=local_rhs_mx,
+                sorted_indices=True,
+            ).squeeze(-2)
         if y_sub.dtype != out_dt:
             y_sub = y_sub.astype(out_dt)
         del w_sub
@@ -1723,7 +1801,7 @@ def _cold_xort_chunked_active_prefill(
         return parts[0][1]
 
     # Fast monotonic concat when all experts were dense (already contiguous chunks in ascending order)
-    if sparse_indices.size == 0:
+    if not sparse_pos.size:
         return mx.concatenate([p[1] for p in parts], axis=0)
 
     # Reorder combined sparse + dense outputs back into exact sorted `cold_rhs_sorted` order
@@ -1808,6 +1886,7 @@ def moe_xort_mixed_qmv(
     prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     dequant_dtype: Any | None = None,
     split: int | None = None,
+    _dense_cold_tasks: np.ndarray | None = None,
 ) -> Any:
     """Single-projection offline-permuted `oMX-XORT` gathered quantized matmul.
 
@@ -1965,6 +2044,7 @@ def moe_xort_mixed_qmv(
             min_toks_per_expert=prefill_min_toks_per_expert,
             max_dequant_bytes=max_dq_bytes,
             dequant_dtype=dequant_dtype,
+            dense_tasks=_dense_cold_tasks,
         )
         y_parts.append(y_cold)
 
@@ -2009,6 +2089,7 @@ def moe_xort_mixed_switch_glu(
     prefill_min_toks_per_expert: int = DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT,
     prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     group_decode_tasks: bool = False,
+    prefill_routing_window: int | None = None,
     dequant_dtype: Any | None = None,
 ) -> Any:
     """Unified offline-permuted `oMX-XORT` MoE SwitchGLU (`uniform-xort`, `mxfp4|xort`, `affine_q4_g64|xort`).
@@ -2188,6 +2269,18 @@ def moe_xort_mixed_switch_glu(
     else:
         shared_split = int(mx.sum(rhs_s < mx.array(nh, dtype=mx.uint32)).item())  # guard: allow-sync
 
+    # Keep the same dot product for each assignment as in the original prompt
+    # windows. Reuse each dense weight slab across the complete prefill.
+    dense_cold_tasks = None
+    if prefill_routing_window is not None and prefill_routing_window < 1:
+        raise ValueError("prefill_routing_window must be positive")
+    if prefill_routing_window is not None and nh == 0 and m_tokens > prefill_routing_window:
+        experts_np = np.asarray(rhs_s, dtype=np.int32)  # guard: allow-sync
+        token_np = np.asarray(lhs_gu_s, dtype=np.int32)  # guard: allow-sync
+        window_expert = (token_np // prefill_routing_window) * e_cold + experts_np
+        counts = np.bincount(window_expert)
+        dense_cold_tasks = counts[window_expert] >= prefill_min_toks_per_expert
+
     gu_s = moe_xort_mixed_qmv(
         x_2d,
         rhs_s,
@@ -2209,6 +2302,7 @@ def moe_xort_mixed_switch_glu(
         prefill_dequant_max_bytes=max_dq_bytes,
         dequant_dtype=dequant_dtype,
         split=shared_split,
+        _dense_cold_tasks=dense_cold_tasks,
     )
     mid_s = _get_compiled_act(mx, act_n, lay, swiglu_limit, swiglu_alpha)(gu_s)
     lhs_dn_s = _get_lhs_repeat(mx, m_tasks, 1)
@@ -2234,6 +2328,7 @@ def moe_xort_mixed_switch_glu(
         prefill_dequant_max_bytes=max_dq_bytes,
         dequant_dtype=dequant_dtype,
         split=shared_split,
+        _dense_cold_tasks=dense_cold_tasks,
     )
     dn_per_exp = dn_s[inv_order].reshape(*exp_mx.shape, k_i)
     if scores_mx is None:
@@ -2283,6 +2378,7 @@ class OmxXortMoEWeights:
         *,
         residual: Any | None = None,
         group_decode_tasks: bool = False,
+        prefill_routing_window: int | None = None,
         prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     ) -> Any:
         return moe_xort_mixed_switch_glu(
@@ -2312,6 +2408,7 @@ class OmxXortMoEWeights:
             scores=scores,
             residual=residual,
             group_decode_tasks=group_decode_tasks,
+            prefill_routing_window=prefill_routing_window,
             prefill_dequant_max_bytes=prefill_dequant_max_bytes,
         )
 
@@ -2337,5 +2434,6 @@ __all__ = [
     "normalize_gu_layout",
     "normalize_hot_format",
     "normalize_moe_act",
+    "supports_windowed_xort_prefill",
     "reference_omx_xort_moe_np",
 ]

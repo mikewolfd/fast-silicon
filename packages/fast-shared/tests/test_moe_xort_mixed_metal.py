@@ -665,3 +665,71 @@ def test_grouped_decode_preserves_each_routed_row(batch: int) -> None:
                 bias, rows, width, (7.0, 1.702),
             )
             np.testing.assert_array_equal(np.asarray(grouped.view(mx.uint16)), np.asarray(reference.view(mx.uint16)))
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="Apple Silicon Metal GPU required")
+def test_windowed_prefill_keeps_sparse_routes_and_reuses_dense_weights(monkeypatch):
+    import mlx.core as mx
+
+    rng = np.random.default_rng(907)
+    width = 128
+    up, up_meta = _make_random_xort_tensors(rng, 4, 2 * width, width)
+    down, down_meta = _make_random_xort_tensors(rng, 4, width, width)
+    weights = {
+        "k_dim": width, "interm_dim": width, "L": 12,
+        "gu_xort_packed": mx.array(up), "gu_xort_meta": mx.array(up_meta),
+        "dn_xort_packed": mx.array(down), "dn_xort_meta": mx.array(down_meta),
+    }
+    # Expert 2 gets six assignments in the first window and twenty in the second.
+    experts = mx.array([[0, 1]] * 26 + [[0, 2]] * 6 + [[0, 2]] * 20 + [[1, 3]] * 12)
+    x = mx.array(rng.standard_normal((64, width)), dtype=mx.float16)
+    decoded_experts = []
+    sparse_assignments = []
+    original_unpack = omx.dequantize_xor_trellis_metal
+    original_qmv = omx._launch_omx_qmv_metal
+
+    def unpack(packed, meta, **kwargs):
+        active = kwargs.get("active_experts")
+        decoded_experts.append(packed.shape[0] if active is None else active.size)
+        return original_unpack(packed, meta, **kwargs)
+
+    def qmv(mx, x, lhs, rhs, **kwargs):
+        sparse_assignments.append(np.asarray(rhs).tolist())
+        return original_qmv(mx, x, lhs, rhs, **kwargs)
+
+    monkeypatch.setattr(omx, "dequantize_xor_trellis_metal", unpack)
+    monkeypatch.setattr(omx, "_launch_omx_qmv_metal", qmv)
+    reference = mx.concatenate([
+        omx.moe_xort_mixed_switch_glu(x[start:start+32], experts[start:start+32], **weights)
+        for start in (0, 32)
+    ])
+    mx.eval(reference)
+    original_decoded = sum(decoded_experts)
+    assert sparse_assignments == [[2] * 6] * 2
+    decoded_experts.clear()
+    sparse_assignments.clear()
+    result = omx.moe_xort_mixed_switch_glu(x, experts, prefill_routing_window=32, **weights)
+    mx.eval(result)
+    assert sparse_assignments == [[2] * 6] * 2
+    assert sum(decoded_experts) < original_decoded
+    np.testing.assert_array_equal(np.asarray(result), np.asarray(reference))
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="requires Metal")
+@pytest.mark.parametrize("width", [2880, 5760])
+def test_four_token_prefill_matches_indexed_gemv_with_partial_groups(width):
+    import mlx.core as mx
+
+    if not omx.supports_windowed_xort_prefill(mx):
+        pytest.skip("M4 Pro prefill dispatch")
+    rng = np.random.default_rng(42)
+    counts = np.array([8, 9, 10, 11])
+    x = mx.array(rng.standard_normal((17, 2880), dtype=np.float32), dtype=mx.float16)
+    w = mx.random.normal((counts.size, width, 2880), dtype=mx.float16)
+    lhs = mx.array(rng.integers(0, len(x), size=int(counts.sum())), dtype=mx.uint32)
+    rhs = mx.array(np.repeat(np.arange(counts.size), counts), dtype=mx.uint32)
+    reference = mx.gather_mm(x[:, None, :], w.swapaxes(-1, -2), lhs_indices=lhs,
+                             rhs_indices=rhs, sorted_indices=True).squeeze(1)
+    actual = omx._four_token_prefill(mx, x, w, lhs, counts)
+    np.testing.assert_array_equal(np.asarray(actual).view(np.uint16),
+                                  np.asarray(reference).view(np.uint16))

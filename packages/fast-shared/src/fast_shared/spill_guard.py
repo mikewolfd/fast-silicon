@@ -2903,6 +2903,14 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         "out": "device bfloat16_t*",
     }
     ctx.capture_one(
+        "omx_xort_prefill_4x4", omx, lambda: omx._get_four_token_prefill_kernel(mx),
+        hot_path="GPT-OSS 20B M4 Pro dense expert prefill", min_gpu_generation="apple9",
+        t_metal="half",
+        buf_overrides={"x": "const device half*", "weights": "const device half*",
+                       "lhs": "const device uint*", "groups": "const device uint*",
+                       "params": "const device uint*", "out": "device half*"},
+    )
+    ctx.capture_one(
         "omx_xort_decode_routes", omx, lambda: omx._get_decode_routes_kernel(mx),
         hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
         buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
@@ -3473,6 +3481,25 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                 "bp_out": "device uchar*",
             },
         )
+
+    for L in (12, 14, 16):
+        for k_al in (True, False):
+            for dtag, tm in (("bf16", "bfloat16_t"), ("f16", "half")):
+                ctx.capture_one(
+                    f"xort_g128_dequant_active_l{L}_al{int(k_al)}_{dtag}",
+                    xt,
+                    lambda L=L, k_al=k_al, dtag=dtag: xt._get_dequant_active_kernel(
+                        mx, L=L, k_aligned=k_al, dtype_tag=dtag
+                    ),
+                    hot_path="XOR-Trellis active-expert MoE dequant (fs-qgwm A3)",
+                    t_metal=tm,
+                    buf_overrides={
+                        "packed": "const device uint*",
+                        "meta": "const device uint*",
+                        "active_experts": "const device uint*",
+                        "params": "const device uint*",
+                    },
+                )
 
 
 def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:

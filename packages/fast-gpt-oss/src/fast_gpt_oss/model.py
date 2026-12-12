@@ -851,8 +851,8 @@ class FastGptOssModel:
         self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
         self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
         self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
-        self._use_grouped_xort_decode = (
-            self._is_m5_nax_moe and self.num_local_experts == 32
+        uniform_xort_20b = (
+            self.num_local_experts == 32
             and self.num_experts_per_tok == 4 and self.H == self.d_ff == 2880
         ) and all(
             (moe := layer.get("omx_moe")) is not None
@@ -860,6 +860,12 @@ class FastGptOssModel:
             and moe.act == "clamped_swiglu" and moe.gu_bias is not None and moe.dn_bias is not None
             for layer in self.layers
         )
+        self._use_grouped_xort_decode = self._is_m5_nax_moe and uniform_xort_20b
+        self._use_xort_windowed_prefill = False
+        if uniform_xort_20b and not self._is_m5_nax_moe:
+            from fast_shared.moe_xort_mixed_metal import supports_windowed_xort_prefill
+
+            self._use_xort_windowed_prefill = supports_windowed_xort_prefill(mx)
         self._moe_hot_threshold = 8
         self._moe_tile_chunk_tokens = 256
         self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
@@ -1708,6 +1714,21 @@ class FastGptOssModel:
         omx_moe = ld.get("omx_moe")
         if omx_moe is not None:
             omx_chunk = 128
+            if n_tok > omx_chunk and getattr(self, "_use_xort_windowed_prefill", False):
+                from fast_shared.moe_xort_mixed_metal import DEFAULT_PREFILL_DEQUANT_MIN_M
+
+                # Very short trailing windows use the decode kernels in the reference.
+                tail = n_tok % omx_chunk
+                wide_end = n_tok - tail if 0 < tail < DEFAULT_PREFILL_DEQUANT_MIN_M else n_tok
+                outputs = []
+                for start in range(0, wide_end, 1024):
+                    span = slice(start, min(start + 1024, wide_end))
+                    outputs.append(omx_moe(pn_2d[span], inds_2d[span], scores_2d[span],
+                                           residual=h_2d[span], prefill_routing_window=omx_chunk))
+                if wide_end < n_tok:
+                    outputs.append(omx_moe(pn_2d[wide_end:], inds_2d[wide_end:],
+                                           scores_2d[wide_end:], residual=h_2d[wide_end:]))
+                return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
             if n_tok <= omx_chunk:
                 return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)
             outs_omx: list[Any] = []
