@@ -57,6 +57,9 @@ with FastPplx(mode="auto", dimensions=512) as model:  # hetero2 if ANE stages ex
 .venv/bin/fast-pplx embed-images page1.png page2.png --chunks 8 --crop-margins --build-index --query "search question"
 ```
 
+For long GPU inputs, `state_dtype="int8"` carries recurrent state between processing slices as 32 INT8 codes, one BF16 scale, and 32 packed four-bit rounding corrections per block. This uses 50 bytes per block of 32 values (128 bytes in FP32). The low-level `gated_delta_update` INT8 interface continues to return codes and scales.
+
+
 ## Choosing modes & index settings
 
 | Setting | Default | Behavior |

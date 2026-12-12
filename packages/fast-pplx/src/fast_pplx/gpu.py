@@ -40,8 +40,10 @@ from fast_shared.embeddings import (
     truncate_and_normalize,
 )
 from fast_shared.gdn_kernels import (
+    dequantize_gdn_state_ef4,
     gdn_chunkwise_wy_prefill,
     normalize_gdn_chunkwise_wy_mode,
+    quantize_gdn_state_ef4,
     resolve_gdn_chunkwise_wy,
 )
 from fast_shared.hf import resolve_hf_model_dir
@@ -1971,6 +1973,7 @@ class PplxGatedDeltaNet(nn.Module):
         *,
         seg_flags_slice: mx.array | None = None,
         keep_conv_state_fp32: bool = False,
+        state_dtype: str | None = None,
     ) -> tuple[mx.array, mx.array, mx.array | tuple[mx.array, mx.array]]:
         B, S_sub, _ = x_slice.shape
 
@@ -2057,7 +2060,7 @@ class PplxGatedDeltaNet(nn.Module):
             mask=mask_slice,
             seg_flags=seg_flags_slice,
             use_kernel=self.use_kernel,
-            state_dtype=self.state_dtype,
+            state_dtype=self.state_dtype if state_dtype is None else state_dtype,
             chunkwise_wy=self.gdn_chunkwise_wy,
         )
         normed = self.norm(out, z).reshape(B, S_sub, self.value_dim)
@@ -2090,14 +2093,12 @@ class PplxGatedDeltaNet(nn.Module):
             )
             return out
 
-        if self.state_dtype == "int8" and self.head_k_dim >= 32 and self.head_k_dim % 32 == 0:
-            rec_state: mx.array | tuple[mx.array, mx.array] | None = (
-                mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.int8),
-                mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim // 32), dtype=mx.bfloat16),
-            )
-        else:
-            init_state_dtype = mx.bfloat16 if self.state_dtype == "bfloat16" else mx.float32
-            rec_state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=init_state_dtype)
+        # Carry INT8 codes plus a packed 4-bit rounding residual between slices.
+        # Small errors in the carried state propagate through the remaining model layers.
+        compensated = self.state_dtype == "int8" and self.head_k_dim % 32 == 0
+        step_dtype = "float32" if compensated else self.state_dtype
+        init_dtype = mx.bfloat16 if step_dtype == "bfloat16" else mx.float32
+        rec_state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=init_dtype)
         conv_state = mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=mx.float32)
         outs: list[mx.array] = []
         for s0, s1 in tile_aligned_slices(S, slice_len=_GDN_SLICE_LEN, min_tail=_GDN_SLICE_LEN):
@@ -2110,9 +2111,16 @@ class PplxGatedDeltaNet(nn.Module):
                 mask_slice,
                 seg_flags_slice=flags_slice,
                 keep_conv_state_fp32=True,
+                state_dtype=step_dtype,
             )
-            rec_eval = rec_state if isinstance(rec_state, tuple) else (rec_state,)
-            mx.async_eval(y_slice, conv_state, *rec_eval)
+            if s1 == S:
+                mx.async_eval(y_slice)
+            elif compensated:
+                packed = quantize_gdn_state_ef4(rec_state)
+                mx.async_eval(y_slice, conv_state, *packed)
+                rec_state = dequantize_gdn_state_ef4(*packed)
+            else:
+                mx.async_eval(y_slice, conv_state, rec_state)
             outs.append(y_slice)
         return mx.concatenate(outs, axis=1)
 

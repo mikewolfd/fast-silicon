@@ -494,7 +494,8 @@ def test_gpu_gdn_staged_tiles_segmented_conv_carry_norms_and_nonfinite() -> None
 
 
 @pytest.mark.gpu_ane
-def test_gpu_block32_int8_state_codec_and_end_to_end_parity() -> None:
+def test_gpu_block32_int8_state_codec_and_end_to_end_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fast_pplx.gpu as gpu_mod
     from fast_pplx.gpu import dequantize_gdn_state_i8, gated_delta_update, quantize_gdn_state_i8
 
     snap = _require_cached_weights()
@@ -543,11 +544,32 @@ def test_gpu_block32_int8_state_codec_and_end_to_end_parity() -> None:
             "Ceramic oxide ionic conductivity across garnet grain boundaries. " * 25,
             "Bidirectional gated delta recurrence maintains orthogonal state across long contexts. " * 260,
         ]
+        long_docs = [
+            "Municipal wastewater systems require permits, site inspections and reliable equipment. " * 330,
+            "Carbon rich soil improves water retention near mature trees after rain. " * 590,
+        ]
+
+        def embed(model: FastPplxGPU) -> np.ndarray:
+            return np.concatenate([
+                model.encode_documents(batch, batch_size=2, max_length=4096, output_dtype="float32", normalize=True)
+                for batch in (docs, long_docs)
+            ])
+
         with FastPplxGPU(model_dir=snap, dtype="float16", state_dtype="float32", use_mapped_embedding=True, local_files_only=True) as g_f32:
-            v_f32 = g_f32.encode_documents(docs, batch_size=2, max_length=4096, output_dtype="float32", normalize=True)
+            v_f32 = embed(g_f32)
+        pack = gpu_mod.quantize_gdn_state_ef4
+        packed_sizes = []
+
+        def record_packed(state):
+            arrays = pack(state)
+            packed_sizes.append((sum(arr.nbytes for arr in arrays), state.size))
+            return arrays
+
+        monkeypatch.setattr(gpu_mod, "quantize_gdn_state_ef4", record_packed)
         with FastPplxGPU(model_dir=snap, dtype="float16", state_dtype="int8", use_mapped_embedding=True, local_files_only=True) as g_i8:
             assert g_i8.state_dtype_name == "int8"
-            v_i8 = g_i8.encode_documents(docs, batch_size=2, max_length=4096, output_dtype="float32", normalize=True)
+            v_i8 = embed(g_i8)
+        assert packed_sizes and all(nbytes * 32 == nvalues * 50 for nbytes, nvalues in packed_sizes)
         cos_e2e = np.sum(v_f32 * v_i8, axis=-1)
         assert float(np.min(cos_e2e)) >= 0.9999, f"End-to-end int8 vs float32 state drift: {cos_e2e}"
 
