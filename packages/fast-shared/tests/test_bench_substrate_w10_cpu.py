@@ -20,7 +20,6 @@ import pytest
 
 import fast_shared.bench as bench_mod
 from fast_shared.bench import (
-    DEFAULT_GPU_LOCK_PATH,
     InsufficientUmaHeadroomError,
     SwapWindowInfo,
     gpu_validation_lock,
@@ -132,7 +131,9 @@ def test_validation_lock_reentrancy_both_env_vars_and_uma_guard_cpu(
     monkeypatch.setenv(env_key, "1")
 
     # Inherited on default lock (None or explicit DEFAULT_GPU_LOCK_PATH): yields None without re-locking.
-    for lp in (None, DEFAULT_GPU_LOCK_PATH):
+    if env_key == "M4_GPU_LOCK_HELD":
+        monkeypatch.setattr(bench_mod, "_probe_host_cpu_brand_stdlib", lambda: "Apple M4")
+    for lp in (None, bench_mod.resolve_default_gpu_lock_path()):
         headroom_calls = {"n": 0}
 
         def _reader() -> float:

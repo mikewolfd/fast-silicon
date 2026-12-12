@@ -6617,7 +6617,7 @@ class FastGemma4Model:
         cache: dict[str, Any],
         *,
         image_token_id: int | None = None,
-        chunk_sz: int = 256,
+        chunk_sz: int | None = None,
         apply_softcap: bool = True,
     ) -> tuple[mx.array, mx.array]:
         """Prefill `[1, L, H]` multimodal prompt into `batch_size=1` cache and emit last-token logits."""
@@ -6626,6 +6626,11 @@ class FastGemma4Model:
         seq_len = len(prompt_ids)
         if seq_len <= 0 or int(inputs_embeds.shape[1]) != seq_len:
             raise ValueError(f"Mismatched prompt_ids len ({seq_len}) vs inputs_embeds ({inputs_embeds.shape})")
+
+        if chunk_sz is None:
+            chunk_sz = 2048 if self.use_bidirectional_vision else 256
+        if chunk_sz <= 0:
+            raise ValueError("chunk_sz must be positive")
 
         l_sys = int(cache["l_sys"])
         k_sys_l = cache["k_sys"]
@@ -6651,11 +6656,10 @@ class FastGemma4Model:
                     in_grp = False
 
             vg_list = [int(x) for x in vis_group_ids]
-            eff_step = max(chunk_sz, 2048) if self.use_bidirectional_vision else chunk_sz
             chunks: list[tuple[int, int]] = []
             s0 = 0
             while s0 < pre_len:
-                s1 = min(pre_len, s0 + eff_step)
+                s1 = min(pre_len, s0 + chunk_sz)
                 if self.use_bidirectional_vision and s1 < pre_len:
                     g_edge = vg_list[s1 - 1]
                     if g_edge >= 0 and vg_list[s1] == g_edge:

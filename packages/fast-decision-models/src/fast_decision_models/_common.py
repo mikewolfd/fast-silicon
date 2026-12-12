@@ -6,12 +6,15 @@ from contextlib import contextmanager
 from hashlib import sha256
 import math
 import os
-from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
 
-HW_LOCK_PATH = resolve_default_gpu_lock_path()
+def __getattr__(name: str) -> Any:
+    if name == "HW_LOCK_PATH":
+        from fast_shared.bench import resolve_default_gpu_lock_path
+
+        return resolve_default_gpu_lock_path()
+    raise AttributeError(name)
 
 
 def runtime_fingerprint(
@@ -74,6 +77,8 @@ def acquire_hw_lock(label: str) -> Iterator[None]:
     if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
         return
+    from fast_shared.bench import gpu_validation_lock
+
     with gpu_validation_lock(lock_path=None, label=label):
         yield
 

@@ -923,50 +923,80 @@ def test_prepare_playbook_records_null_fields_types_and_teacher_answer_equality_
 
 
 def test_acquire_hw_lock_chip_aware_m4_m5_env_restore_and_exception_cleanup_cpu(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from contextlib import contextmanager
+    import fcntl
     import os
 
     import fast_gemma4.cli as g4_cli
     import fast_shared.bench as fs_bench
-    import fast_shared.hw_check as fs_hw
 
-    acquired: list[tuple[str, str]] = []
+    m4_lock = tmp_path / "m4_gpu_validation.lock"
+    m5_lock = tmp_path / "m5_gpu_validation.lock"
+    m4_real = os.path.realpath(str(m4_lock))
+    m5_real = os.path.realpath(str(m5_lock))
 
-    @contextmanager
-    def _fake_locked_swap_window(lock_path: str, *, label: str = ""):
-        acquired.append((str(lock_path), str(label)))
-        yield {"label": label, "lock_path": str(lock_path)}
+    monkeypatch.setattr(fs_bench, "DEFAULT_M4_GPU_LOCK_PATH", str(m4_lock))
+    monkeypatch.setattr(fs_bench, "DEFAULT_M5_GPU_LOCK_PATH", str(m5_lock))
 
-    monkeypatch.setattr(fs_bench, "locked_swap_window", _fake_locked_swap_window)
-    for var in ("FAST_SILICON_CPU_ONLY", "FAST_SILICON_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD"):
+    flock_ex_count = 0
+    real_flock = fcntl.flock
+
+    def _spy_flock(fd: int, op: int) -> None:
+        nonlocal flock_ex_count
+        if op & fcntl.LOCK_EX:
+            flock_ex_count += 1
+        real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", _spy_flock)
+    for var in (
+        "FAST_SILICON_CPU_ONLY",
+        "FAST_SILICON_GPU_LOCK_HELD",
+        "FAST_SILICON_GPU_LOCK_HELD_PATH",
+        "FAST_SILICON_GPU_LOCK_PATH",
+        "M4_GPU_LOCK_HELD",
+    ):
         monkeypatch.delenv(var, raising=False)
 
-    # 1. M4 host -> /tmp/m4_gpu_validation.lock, exports all 3 env vars, restores on exit & exception
-    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M4 Pro", "brand": "Apple M4 Pro"})
+    # 1. M4 host -> m4 lock path (canonical realpath), exports all 3 env vars, restores on exit
+    monkeypatch.setattr(fs_bench, "_probe_host_cpu_brand_stdlib", lambda: "Apple M4 Pro")
     with g4_cli.acquire_hw_lock("m4_test"):
         assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
-        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == "/tmp/m4_gpu_validation.lock"
+        assert os.path.realpath(os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "")) == m4_real
         assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
         # Nested re-entrant call must NOT acquire again
         with g4_cli.acquire_hw_lock("m4_nested"):
             pass
-    assert acquired == [("/tmp/m4_gpu_validation.lock", "m4_test")]
+    assert flock_ex_count == 1
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
     assert "M4_GPU_LOCK_HELD" not in os.environ
 
-    # 2. M5 host -> /tmp/m5_gpu_validation.lock; M4_GPU_LOCK_HELD=1 must NOT bypass M5 lock!
-    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M5", "brand": "Apple M5"})
-    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    # 2. M5 host -> m5 lock path; standalone acquisition does NOT set M4_GPU_LOCK_HELD,
+    #    and the legacy M4 flag alone must still acquire the M5 lock.
+    monkeypatch.setattr(fs_bench, "_probe_host_cpu_brand_stdlib", lambda: "Apple M5")
     with g4_cli.acquire_hw_lock("m5_test"):
         assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
-        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == "/tmp/m5_gpu_validation.lock"
-        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
-    assert acquired[-1] == ("/tmp/m5_gpu_validation.lock", "m5_test")
+        assert os.path.realpath(os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "")) == m5_real
+        assert "M4_GPU_LOCK_HELD" not in os.environ
+        with g4_cli.acquire_hw_lock("m5_nested"):
+            pass
+    assert flock_ex_count == 2
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
+
+    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    with g4_cli.acquire_hw_lock("m5_with_m4_held"):
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        assert os.path.realpath(os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "")) == m5_real
+        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    assert flock_ex_count == 3
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
     assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
 
     # 3. Exception cleanup restores previous env cleanly
@@ -975,13 +1005,15 @@ def test_acquire_hw_lock_chip_aware_m4_m5_env_restore_and_exception_cleanup_cpu(
         with g4_cli.acquire_hw_lock("m5_err"):
             assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
             raise RuntimeError("boom")
+    assert flock_ex_count == 4
     assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
 
     # 4. M4_GPU_LOCK_HELD=1 DOES bypass on M4 host
-    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M4", "brand": "Apple M4"})
+    monkeypatch.setattr(fs_bench, "_probe_host_cpu_brand_stdlib", lambda: "Apple M4")
     monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
-    count_before = len(acquired)
+    count_before = flock_ex_count
     with g4_cli.acquire_hw_lock("m4_inherited"):
         pass
-    assert len(acquired) == count_before
+    assert flock_ex_count == count_before

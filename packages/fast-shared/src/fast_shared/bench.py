@@ -2562,7 +2562,7 @@ def is_gpu_lock_inherited(lock_path: str | Path | None = None) -> bool:
     m4_real = os.path.realpath(DEFAULT_M4_GPU_LOCK_PATH)
     m5_real = os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH)
     def_real = os.path.realpath(eff_default)
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1" and resolved in {m4_real, def_real}:
+    if os.environ.get("M4_GPU_LOCK_HELD") == "1" and resolved != m5_real and resolved in {m4_real, def_real}:
         return True
     if (
         os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
@@ -3020,8 +3020,8 @@ def gpu_validation_lock(
     - Tracks held canonical lock paths via ``FAST_SILICON_GPU_LOCK_PATH`` (``os.pathsep``-delimited)
       so nested re-entry on ANY lock path (default or custom) yields ``None`` without self-deadlock,
       while holding a custom lock never bypasses another lock path or the default lock.
-    - Also recognizes legacy ``M4_GPU_LOCK_HELD="1"`` and ``FAST_SILICON_GPU_LOCK_HELD="1"`` as
-      inherited re-entrancy for the default lock path when ``FAST_SILICON_GPU_LOCK_PATH`` is unset.
+    - With no recorded paths, ``FAST_SILICON_GPU_LOCK_HELD="1"`` covers the default lock.
+      The legacy ``M4_GPU_LOCK_HELD="1"`` flag excludes the M5 lock.
     - Otherwise acquires the exclusive lock via EITHER ``fast_shared.gpu_queue.gpu_queue_lock``
       (when ``use_queue=True``, default ``priority=0`` normal) OR direct ``fcntl.flock(fd, LOCK_EX)``
       (when ``use_queue=False``) — never nested, avoiding BSD ``flock(2)`` self-deadlock.
@@ -3041,7 +3041,7 @@ def gpu_validation_lock(
     raw_held_paths = os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
     held_paths = [p for p in raw_held_paths.split(os.pathsep) if p]
     env_held = (
-        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        (not is_m5_lock and os.environ.get("M4_GPU_LOCK_HELD") == "1")
         or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
     )
     if (eff_real in held_paths) or (not held_paths and env_held and same_default_lock):

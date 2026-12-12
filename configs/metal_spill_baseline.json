@@ -9,8 +9,8 @@
         "supports_metal4": true,
         "supports_apple10_nax": true,
         "total_audited": 302,
-        "zero_spill_count": 284,
-        "spilling_count": 18,
+        "zero_spill_count": 285,
+        "spilling_count": 17,
         "skipped_count": 0,
         "const_device_violation_count": 94
       },
@@ -75,9 +75,6 @@
         "fast_bge_small.gpu::bge_varlen_fa32_mpp_32x64": {
           "spill_bytes": 80,
           "const_device_violation": true
-        },
-        "fast_gpt_oss.kernels::hydragen_p1_nax": {
-          "spill_bytes": 16
         },
         "fast_bge_small.gpu::bge_cls_attn_d32_f16": {
           "spill_bytes": 0,

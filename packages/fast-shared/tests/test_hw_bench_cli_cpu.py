@@ -835,6 +835,8 @@ def test_hw_bench_cli_agx_soc_telemetry_slc_sizes_and_safe_wired_limit(
 ) -> None:
     import fast_shared.worker_hooks as fs_hooks
 
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
+
     class _StubAgxWin:
         def __init__(self, payload: dict[str, Any] | None) -> None:
             self._payload = payload

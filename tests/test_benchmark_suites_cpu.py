@@ -2784,6 +2784,7 @@ def test_spawn_isolated_worker_handles_nonnewline_prefix_and_worker_out_file_cpu
     args = SimpleNamespace(
         tier="tier1",
         lockfile=None,
+        lock_path=str(tmp_path / "worker.lock"),
         cache_dir=None,
         local_files_only=True,
         max_items=None,
@@ -3856,8 +3857,9 @@ def test_unified_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: pytes
         (_load_script("test_w11_reapo_lock", "bench_reapo_suites_m5.py"), "_gpu_validation_lock"),
         (pplx_mod, "_hw_lock"),
     ]
+    expected_lock = bench_mod.resolve_default_gpu_lock_path()
     for mod, attr in wrappers:
-        assert os.path.realpath(mod._LOCK_PATH) == os.path.realpath("/tmp/m4_gpu_validation.lock")
+        assert Path(mod._LOCK_PATH).resolve() == expected_lock.resolve()
         monkeypatch.setattr(mod, "_LOCK_PATH", str(shared_lock))
         lock_fn = getattr(mod, attr)
         with lock_fn():

@@ -2323,12 +2323,13 @@ def _render_hydragen_p1_nax_source(
     num_sgs: int = 4,
     relaxed: bool = True,
 ) -> str:
-    """Render Apple10 NAX `16x32x16` FlashAttention P1 kernel (`9.0 KiB`, in-register online softmax)."""
+    """Render Apple10 NAX `16x32x16` FlashAttention P1 kernel (13 KiB threadgroup memory, in-register online softmax)."""
     n_q = spec.num_attention_heads
     threads = num_sgs * 32
     b_per_tg = num_sgs * 2
     ld_k = 72
     ld_v = 36
+    ld_q = 32
     rel_str = "true" if relaxed else "false"
     return f"""
     const uint B     = Params[0];
@@ -2350,7 +2351,9 @@ def _render_hydragen_p1_nax_source(
     const bool b1_valid = (b1 < B);
     const uint hq = hkv * 8u + r0_loc;
 
-    metal::vec<half, 8> q_0, q_1, q_2, q_3;
+    // Stage the upper half of each query once to limit live registers across K/V tiles.
+    threadgroup half Qs_hi[{num_sgs} * 16 * {ld_q}];
+    metal::vec<half, 8> q_0, q_1;
     const size_t q0_base = ((size_t)(b0_valid ? b0 : 0u) * {n_q}u + hq) * 64u;
     const size_t q1_base = ((size_t)(b1_valid ? b1 : 0u) * {n_q}u + hq) * 64u;
     {{
@@ -2365,16 +2368,20 @@ def _render_hydragen_p1_nax_source(
         q_1[0] = v01[0]; q_1[1] = v01[1]; q_1[2] = v01[2]; q_1[3] = v01[3];
         q_1[4] = v11[0]; q_1[5] = v11[1]; q_1[6] = v11[2]; q_1[7] = v11[3];
 
-        const half4 v02 = b0_valid ? mx_nax_load4<half>(Q + q0_base + c_base + 32u) : half4(0.0h);
-        const half4 v12 = b1_valid ? mx_nax_load4<half>(Q + q1_base + c_base + 32u) : half4(0.0h);
-        q_2[0] = v02[0]; q_2[1] = v02[1]; q_2[2] = v02[2]; q_2[3] = v02[3];
-        q_2[4] = v12[0]; q_2[5] = v12[1]; q_2[6] = v12[2]; q_2[7] = v12[3];
-
-        const half4 v03 = b0_valid ? mx_nax_load4<half>(Q + q0_base + c_base + 48u) : half4(0.0h);
-        const half4 v13 = b1_valid ? mx_nax_load4<half>(Q + q1_base + c_base + 48u) : half4(0.0h);
-        q_3[0] = v03[0]; q_3[1] = v03[1]; q_3[2] = v03[2]; q_3[3] = v03[3];
-        q_3[4] = v13[0]; q_3[5] = v13[1]; q_3[6] = v13[2]; q_3[7] = v13[3];
+        threadgroup half* qs_sg = Qs_hi + simdgroup_index_in_threadgroup * (16u * {ld_q}u);
+        for (uint idx = uint(lane); idx < 128u; idx += 32u) {{
+            const uint r = idx >> 3;
+            const uint c_loc = (idx & 7u) << 2;
+            const bool is_b1 = (r >= 8u);
+            const bool b_ok = is_b1 ? b1_valid : b0_valid;
+            const uint bi = is_b1 ? b1 : b0;
+            const uint hqi = hkv * 8u + (r & 7u);
+            const size_t q_off = ((size_t)(b_ok ? bi : 0u) * {n_q}u + hqi) * 64u + 32u + c_loc;
+            *reinterpret_cast<threadgroup half4*>(qs_sg + r * {ld_q}u + c_loc)
+                = b_ok ? mx_nax_load4<half>(Q + q_off) : half4(0.0h);
+        }}
     }}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     threadgroup half Ks[32 * {ld_k}];
     threadgroup half Vs_T[64 * {ld_v}];
@@ -2435,13 +2442,21 @@ def _render_hydragen_p1_nax_source(
             mx_nax_frag_load_tg<half, {ld_k}>(k1, Ks, sc, short(16), short(16));
             mx_nax_mma_16x32x16<half, half, {rel_str}>(s_0, s_1, q_1, k0, k1);
 
-            mx_nax_frag_load_tg<half, {ld_k}>(k0, Ks, sc, short(0),  short(32));
-            mx_nax_frag_load_tg<half, {ld_k}>(k1, Ks, sc, short(16), short(32));
-            mx_nax_mma_16x32x16<half, half, {rel_str}>(s_0, s_1, q_2, k0, k1);
-
-            mx_nax_frag_load_tg<half, {ld_k}>(k0, Ks, sc, short(0),  short(48));
-            mx_nax_frag_load_tg<half, {ld_k}>(k1, Ks, sc, short(16), short(48));
-            mx_nax_mma_16x32x16<half, half, {rel_str}>(s_0, s_1, q_3, k0, k1);
+            const threadgroup half* qs_sg = Qs_hi + sg_id * (16u * {ld_q}u);
+            {{
+                metal::vec<half, 8> qt;
+                mx_nax_frag_load_tg<half, {ld_q}>(qt, qs_sg, sc, short(0), short(0));
+                mx_nax_frag_load_tg<half, {ld_k}>(k0, Ks, sc, short(0),  short(32));
+                mx_nax_frag_load_tg<half, {ld_k}>(k1, Ks, sc, short(16), short(32));
+                mx_nax_mma_16x32x16<half, half, {rel_str}>(s_0, s_1, qt, k0, k1);
+            }}
+            {{
+                metal::vec<half, 8> qt;
+                mx_nax_frag_load_tg<half, {ld_q}>(qt, qs_sg, sc, short(0), short(16));
+                mx_nax_frag_load_tg<half, {ld_k}>(k0, Ks, sc, short(0),  short(48));
+                mx_nax_frag_load_tg<half, {ld_k}>(k1, Ks, sc, short(16), short(48));
+                mx_nax_mma_16x32x16<half, half, {rel_str}>(s_0, s_1, qt, k0, k1);
+            }}
         }}
 
         const uint col_lo = uint(sc.x);
@@ -2468,6 +2483,14 @@ def _render_hydragen_p1_nax_source(
         const float nm1 = max(m1, bm1);
         const float al0 = (l0 > 0.0f) ? metal::exp(m0 - nm0) : 1.0f;
         const float al1 = (l1 > 0.0f) ? metal::exp(m1 - nm1) : 1.0f;
+
+        MX_NAX_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {{
+            o_0[j] *= al0; o_0[4u + j] *= al1;
+            o_1[j] *= al0; o_1[4u + j] *= al1;
+            o_2[j] *= al0; o_2[4u + j] *= al1;
+            o_3[j] *= al0; o_3[4u + j] *= al1;
+        }}
 
         metal::vec<half, 8> p_0, p_1;
         float bl0 = 0.0f;
@@ -2496,14 +2519,6 @@ def _render_hydragen_p1_nax_source(
         l1 = l1 * al1 + bl1;
         m0 = nm0;
         m1 = nm1;
-
-        MX_NAX_UNROLL
-        for (uint j = 0u; j < 4u; ++j) {{
-            o_0[j] *= al0; o_0[4u + j] *= al1;
-            o_1[j] *= al0; o_1[4u + j] *= al1;
-            o_2[j] *= al0; o_2[4u + j] *= al1;
-            o_3[j] *= al0; o_3[4u + j] *= al1;
-        }}
 
         {{
             metal::vec<half, 8> v0, v1;

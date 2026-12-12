@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import socket
 import stat
 import threading
 import time
@@ -446,6 +447,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 class _ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = socket.SOMAXCONN
 
 
 class ManagedHTTPServer:

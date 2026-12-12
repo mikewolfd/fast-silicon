@@ -585,8 +585,9 @@ def test_fast_qwen3_first_token_logits_all_three_head_modes_cpu() -> None:
     v_full = 16
     hidden_dim = 8
     rng = np.random.default_rng(29)
-    orig_w = rng.normal(0.0, 0.5, size=(v_full, hidden_dim)).astype(np.float32)
-    h_vecs = rng.normal(0.0, 1.0, size=(3, hidden_dim)).astype(np.float32)
+    # Exactly representable dot products isolate vocabulary ordering across GPU math modes.
+    orig_w = rng.integers(-16, 17, size=(v_full, hidden_dim)).astype(np.float32) / 16
+    h_vecs = rng.integers(-16, 17, size=(3, hidden_dim)).astype(np.float32) / 8
     expected_orig = (h_vecs @ orig_w.T).astype(np.float32)
 
     class _FakeTok:

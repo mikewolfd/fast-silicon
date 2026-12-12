@@ -149,7 +149,7 @@ def test_render_kernel_sources_apple9_default_and_apple10_nax_opt_in_cpu() -> No
 
 
 def test_apple10_nax_msl_static_invariants_cpu() -> None:
-    """Check TG budget (`<= 9.0 KiB` `Ws`/`Ks+Vs_T`), zero `tg_x`/`Dtile`, no `exp` shadowing, and subnormal stores."""
+    """Check threadgroup allocations (MoE up to 9 KiB, attention 13 KiB), zero `tg_x`/`Dtile`, no `exp` shadowing, and subnormal stores."""
     assert NAX_BK == 64
     assert NAX_BK_PAD == 72
     assert MOE_NAX_MIN_TOKENS == 24
@@ -178,11 +178,12 @@ def test_apple10_nax_msl_static_invariants_cpu() -> None:
         # No raw `(const device uint*)` cast in NAX kernels
         assert "(const device uint*)" not in src, f"Raw device cast in {name}"
 
-    # Verify threadgroup `Ws` / `Ks+Vs_T` budgets are strictly <= 9.0 KiB (9216 bytes)
+    # The attention kernel adds 4 KiB for upper query columns to its 9 KiB K/V tile.
     assert "threadgroup bfloat Ws[32 * 72];" in srcs["moe_gu_swiglu_nax_bm32_bn16"]["source"]
     assert "threadgroup bfloat Ws[64 * 72];" in srcs["moe_gu_swiglu_nax_bm64_bn32"]["source"]
     assert "threadgroup bfloat Ws[BN * 72];" in srcs["moe_dn_nax_bm32"]["source"]
     assert "threadgroup bfloat Ws[BN * 72];" in srcs["moe_dn_nax_bm64"]["source"]
+    assert "threadgroup half Qs_hi[4 * 16 * 32];" in srcs["hydragen_p1_nax"]["source"]
     assert "threadgroup half Ks[32 * 72];" in srcs["hydragen_p1_nax"]["source"]
     assert "threadgroup half Vs_T[64 * 36];" in srcs["hydragen_p1_nax"]["source"]
     assert "metal::exp(" in srcs["moe_gu_swiglu_nax_bm32_bn16"]["source"]

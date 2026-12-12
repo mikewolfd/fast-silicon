@@ -1465,7 +1465,7 @@ def test_forward_embeds_into_slots_review_regressions_cpu(tmp_path: Path, monkey
     mx.eval(lg_mc, lg_mc_nw, lg_mc_b1)
     # Exact 0.0 ULP parity between wrapping ring (swa_ring_cap=8, prior_len=12) and non-wrapping ring (swa_ring_cap=32)
     assert float(mx.max(mx.abs(lg_mc.astype(mx.float32) - lg_mc_nw.astype(mx.float32)))) == 0.0
-    # Matches single-chunk prefill_multimodal_b1 (with swa_ring_cap=8 tail-slice) within BF16 GEMM tiling tolerance
+    # Compare both prefill implementations with the same six-token chunks and ring capacity.
     assert float(mx.max(mx.abs(lg_mc.astype(mx.float32) - lg_mc_b1.astype(mx.float32)))) <= 2e-2
     assert int(mx.argmax(lg_mc[0, 0]).item()) == int(mx.argmax(lg_mc_b1[0, 0]).item())
 
