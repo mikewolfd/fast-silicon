@@ -2556,6 +2556,8 @@ class Qwen4SparseMoeBlock(nn.Module):
             or flat.dtype != mx.bfloat16
             or self.top_k != 8
             or not self.norm_topk_prob
+            # BF16 decode must use the checkpoint's quantized projection when present.
+            or isinstance(self.shared_expert_gate, nn.QuantizedLinear)
             or not isinstance(self.gate, nn.Linear)
             or self.gate.weight.shape != (256, 2048)
             or self.gate.weight.dtype != mx.bfloat16
