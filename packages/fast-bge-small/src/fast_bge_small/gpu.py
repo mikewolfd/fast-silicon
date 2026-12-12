@@ -567,19 +567,30 @@ def should_use_fused_mpp(caps: dict[str, Any] | None = None) -> bool:
     return bool(c.get("metal4", False)) and tuple(c.get("macos_version", (0,))) >= (26, 0)
 
 
-def _build_mpp_kernels(caps: dict[str, Any] | None = None):
-    """Instantiate fused FP16 MPP kernels only when Metal 4 is supported on the current host."""
+def _mpp_tile_cols(caps: dict[str, Any]) -> int:
+    # The 4,000-document OCR benchmark favors narrower tiles on M4 Pro.
+    return 64 if caps.get("device_name") == "Apple M4 Pro" else 128
+
+
+def _build_mpp_kernels(caps: dict[str, Any], tile_cols: int):
+    """Instantiate the three packed linear kernels on Metal 4 hosts."""
     if not should_use_fused_mpp(caps):
         return (None, None, None)
-    # Fused FP16 MPP kernels with tn=128 output columns (all BGE widths 384/768/1152/1536
-    # are exact multiples of 128): -10.64% E2E on Base M5 (Apple10) and bit-identical on M4 Pro (Apple9).
-    mpp_qkv = make_mpp_matmul_kernel("bge_mpp_bias_128x128_8", epilogue="bias", tm=128, tn=128, sgs=8)
-    mpp_bias_res = make_mpp_matmul_kernel("bge_mpp_bias_res_64x128_4", epilogue="bias_res", tm=64, tn=128, sgs=4)
-    mpp_bias_gelu = make_mpp_matmul_kernel("bge_mpp_bias_gelu_64x128_4", epilogue="bias_gelu", tm=64, tn=128, sgs=4)
+    mpp_qkv = make_mpp_matmul_kernel(
+        "bge_mpp_bias", epilogue="bias", tm=128, tn=tile_cols, sgs=8,
+    )
+    mpp_bias_res = make_mpp_matmul_kernel(
+        "bge_mpp_bias_res", epilogue="bias_res", tm=64, tn=tile_cols, sgs=4,
+    )
+    mpp_bias_gelu = make_mpp_matmul_kernel(
+        "bge_mpp_bias_gelu", epilogue="bias_gelu", tm=64, tn=tile_cols, sgs=4,
+    )
     return (mpp_qkv, mpp_bias_res, mpp_bias_gelu)
 
 
-_MPP_QKV, _MPP_BIAS_RES, _MPP_BIAS_GELU = _build_mpp_kernels()
+_MPP_CAPS = probe_metal_capabilities()
+_MPP_TILE_COLS = _mpp_tile_cols(_MPP_CAPS)
+_MPP_QKV, _MPP_BIAS_RES, _MPP_BIAS_GELU = _build_mpp_kernels(_MPP_CAPS, _MPP_TILE_COLS)
 
 
 def _build_fa32_mpp_32x64_kernel(caps: dict[str, Any] | None = None):
@@ -890,16 +901,16 @@ class FastBgeSmallGPU:
 
         gy128 = M_pad // 128
         gy64 = M_pad // 64
-        gx_1152_128 = (1152 // 128) * 256  # 128x128 tile, 8 simdgroups = 256 threads
-        gx_768_128 = (768 // 128) * 256
-        gx_384_128 = (384 // 128) * 128    # 64x128 tile, 4 simdgroups = 128 threads
-        gx_1536_128 = (1536 // 128) * 128
+        gx_1152 = (1152 // _MPP_TILE_COLS) * 256  # 8 SIMD groups
+        gx_768 = (768 // _MPP_TILE_COLS) * 256
+        gx_384 = (384 // _MPP_TILE_COLS) * 128  # 4 SIMD groups
+        gx_1536 = (1536 // _MPP_TILE_COLS) * 128
 
         for l in range(11):
             ld = self.layers[l]
             qkv = _MPP_QKV(
                 inputs=[h, ld["w_qkv"], ld["b_qkv"]],
-                grid=(gx_1152_128, gy128, 1),
+                grid=(gx_1152, gy128, 1),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(M_pad, 1152)],
                 output_dtypes=[mx.float16],
@@ -914,7 +925,7 @@ class FastBgeSmallGPU:
             )[0]
             h_res = _MPP_BIAS_RES(
                 inputs=[attn_out, ld["w_o"], ld["b_o"], h],
-                grid=(gx_384_128, gy64, 1),
+                grid=(gx_384, gy64, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(M_pad, 384)],
                 output_dtypes=[mx.float16],
@@ -928,14 +939,14 @@ class FastBgeSmallGPU:
             )[0]
             act = _MPP_BIAS_GELU(
                 inputs=[h, ld["w_up"], ld["b_up"]],
-                grid=(gx_1536_128, gy64, 1),
+                grid=(gx_1536, gy64, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(M_pad, 1536)],
                 output_dtypes=[mx.float16],
             )[0]
             h_res2 = _MPP_BIAS_RES(
                 inputs=[act, ld["w_dn"], ld["b_dn"], h],
-                grid=(gx_384_128, gy64, 1),
+                grid=(gx_384, gy64, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(M_pad, 384)],
                 output_dtypes=[mx.float16],
@@ -953,7 +964,7 @@ class FastBgeSmallGPU:
         ld_t = self._single_layers[11]
         kv11 = _MPP_QKV(
             inputs=[h, ld["w_kv"], ld["b_kv"]],
-            grid=(gx_768_128, gy128, 1),
+            grid=(gx_768, gy128, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(M_pad, 768)],
             output_dtypes=[mx.float16],

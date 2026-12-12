@@ -83,6 +83,8 @@ Parallel 9-shape Core ML compile (`--jobs 4`) completes in `2.24 s` on M5 (vs. `
 
 The M4 Pro encoded the 4,000 OCR documents in 4.57 seconds, about **875 docs/s**. This package benchmark times pretokenized document encoding. W1 starts from raw text and also times query encoding. The 11.26× M5 speedup in the retrieval table above compares elapsed time for that 325-query workload.
 
+On M4 Pro, packed GPU matrix operations default to 64 output columns per tile. In four cooled passes over the same 4,000 OCR documents, combined GPU and Neural Engine throughput averaged 878 docs/s with 64 columns and 806 docs/s with 128 columns at matched GPU clocks. Other supported chips use 128 columns.
+
 On the 64-doc verification fixture (`bge-small verify`), minimum cosine similarity vs. FP16 reference is `0.999998` (`gpu`), `0.999984` (`hetero`), and `0.999986` (24-tok `ane`).
 
 ## What keeps it fast
