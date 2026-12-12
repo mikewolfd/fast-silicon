@@ -161,12 +161,13 @@ def test_ovis_engine_speculative_bit_identity_and_structured_markdown_hw(tmp_pat
                     ),
                 ),
             )
+            partial_table = "| Line Item | Status | Amount |\n| --- | --- | ---: |\n| Office Supplies | Paid | $1,250.00 |"
             recovered_md, _, z_res, z_meta = eng._run_zoom_recovery(
                 src_img,
                 fake_pre,
                 rot_cw=0,
-                rendered="| Line Item | Status | Amount |\n| --- | --- | ---: |\n| Office Supplies | Paid | $1,250.00 |",
-                raw_text="| Line Item | Status | Amount |\n| --- | --- | ---: |\n| Office Supplies | Paid | $1,250.00 |",
+                rendered=partial_table,
+                raw_text=partial_table,
                 page_index=0,
                 prompt=None,
                 output_format="markdown",
@@ -186,9 +187,13 @@ def test_ovis_engine_speculative_bit_identity_and_structured_markdown_hw(tmp_pat
         assert res_strict.timings.accepted_draft_tokens > 0
         assert "zoom_recovery" not in res_zoom_clean.metadata
         assert z_res is not None
-        assert z_meta is not None and z_meta["triggered"] is True and z_meta["appended"] is True
+        assert z_meta is not None and z_meta["triggered"] is True
         assert "780.25" in z_meta["recovered_numbers"]
-        assert "780.25" in recovered_md
+        assert "780.25" in z_meta["recovered_text"]
+        # The crop is itself a table. Keep its recovered value in metadata.
+        assert z_meta["skipped_append_reason"] == "duplicate_table"
+        assert z_meta["appended"] is False
+        assert recovered_md == partial_table
         for item in (res_off, res_spec, res_html, res_strict_off, res_strict, res_zoom_clean):
             assert item.markdown_validation is not None
             assert item.markdown_validation.valid is True
