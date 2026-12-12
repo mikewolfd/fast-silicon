@@ -97,6 +97,16 @@ def _wait_until(
     assert predicate(), message
 
 
+def _wait_for_two_burden_ticks(agent: WorkerAgent, job_id: str) -> None:
+    def ticks() -> int:
+        with agent._state_lock:
+            entry = agent._active_jobs.get(job_id)
+            return entry.during_total_ticks if entry is not None else 0
+
+    start = ticks()
+    _wait_until(lambda: ticks() >= start + 2, message=f"Missing burden samples for {job_id}")
+
+
 class FakeProbe:
     """Thread-safe configurable TelemetryProbe double."""
 
@@ -5634,7 +5644,7 @@ def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
         )
         # Simulate the managed GPU bench driving AGX to 96% with zero external contenders.
         probe_clean.update_sample(agx_device_util_pct=96.0)
-        time.sleep(0.12)
+        _wait_for_two_burden_ticks(agent_clean, "bench-own-agx")
         probe_clean.update_sample(agx_device_util_pct=0.0)
         mock_exec_clean.handles["bench-own-agx"].finish()
         _wait_until(
@@ -6055,7 +6065,7 @@ def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
         # Simulate Metal XPC shader compiler spiking to 88% CPU alongside managed GPU AGX util.
         probe.update_sample(agx_device_util_pct=94.0)
         probe.set_processes([mtl_xpc])
-        time.sleep(0.14)
+        _wait_for_two_burden_ticks(agent, "bench-mtl-xpc")
         probe.set_processes([])
         probe.update_sample(agx_device_util_pct=0.0)
         mock_exec.handles["bench-mtl-xpc"].finish()

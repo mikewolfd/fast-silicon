@@ -255,10 +255,9 @@ def _write_aligned_shard(
 
     target = out_dir / filename
     fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(out_dir))
-    os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with tmp_path.open("wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.write(magic + b"\x00" * (_IVF_ALIGN - len(magic)))
             for off, raw in payloads:
                 pad = off - fh.tell()
@@ -268,6 +267,9 @@ def _write_aligned_shard(
             tail = total_bytes - fh.tell()
             if tail > 0:
                 fh.write(b"\x00" * tail)
+            # Finish pending writes before readers map the newly published shard.
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
