@@ -245,6 +245,16 @@ class FastQwen3Tokenizer:
             chunks.append(f"{IM_START}assistant\n{THINK_OPEN}\n\n{THINK_CLOSE}\n\n")
         return "".join(chunks)
 
+    def encode_infill(self, prefix: str, suffix: str) -> list[int]:
+        """Place the cursor between independent code fragments without chat formatting."""
+        markers = ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>")
+        if any(marker in prefix or marker in suffix for marker in markers):
+            raise ValueError("Code contains a reserved fill-in-the-middle marker")
+        start, end, middle = (self._tok.token_to_id(marker) for marker in markers)
+        if start is None or end is None or middle is None:
+            raise ValueError("Tokenizer does not support fill-in-the-middle completion")
+        return [start, *self.encode(prefix), end, *self.encode(suffix), middle]
+
     def encode_chat(
         self,
         prompt_or_messages: str | Sequence[Mapping[str, Any]],

@@ -228,7 +228,8 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         kind="chat",
         package="fast_qwen3",
         factory="fast_qwen3.engine:FastQwen3Engine",
-        factory_kwargs={"local_files_only": True, "warmup": False},
+        # Materialize lazy MLX weights on their owning thread before request threads use them.
+        factory_kwargs={"local_files_only": True, "warmup": True},
         aliases=(
             "fast-qwen3",
             "qwen3.5",
@@ -241,7 +242,7 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         parameter_size="4B",
         quantization_level="Q4_0",
         context_length=32768,
-        capabilities=("completion", "tools", "vision", "thinking"),
+        capabilities=("completion", "tools", "vision", "thinking", "insert"),
         owned_by="qwen",
         extra_key="fast_qwen3",
         default_whitespace_flexible=None,
@@ -769,6 +770,9 @@ class UnifiedModelGateway:
                 if not cand_disk.is_relative_to(root_disk):
                     raise ValueError(f"Unsafe prefix_disk_dir subdir for model_id={spec.model_id!r}")
                 sub_disk_dir = str(cand_disk)
+                if spec.factory == "fast_qwen4.engine:FastQwen4Engine":
+                    # Qwen4 creates its rolling prefix trees lazily, after worker startup.
+                    fkw.update(prefix_disk_dir=sub_disk_dir, prefix_disk_budget_mb=prefix_disk_budget_mb)
 
             mgr = SubprocessIdleEngineManager(
                 spec.factory,
@@ -787,6 +791,7 @@ class UnifiedModelGateway:
                 after_spawn_hook=self.coordinator.make_after_spawn_hook(spec.model_id),
                 supports_multimodal=("vision" in spec.capabilities),
             )
+            mgr.supports_infill = "insert" in spec.capabilities
             self.coordinator.register(spec, mgr)
             self.managers[spec.model_id] = mgr
             self.model_metadata[spec.model_id] = spec.to_ollama_metadata()

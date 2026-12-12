@@ -92,6 +92,8 @@ class SubprocessGenerationItem:
     reasoning: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     ttft_ms: float | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
 
 
 @dataclass
@@ -128,6 +130,8 @@ def _json_safe(obj: Any) -> Any:
 
 
 def _serialize_generation_item(item: Any) -> dict[str, Any]:
+    from fast_shared.cache_usage import WRITE_FIELDS, cache_count
+
     raw_tids = getattr(item, "token_ids", None)
     token_ids = [int(t) for t in raw_tids] if raw_tids is not None else []
     payload: dict[str, Any] = {
@@ -143,6 +147,8 @@ def _serialize_generation_item(item: Any) -> dict[str, Any]:
         "reasoning": getattr(item, "reasoning", None),
         "tool_calls": _json_safe(getattr(item, "tool_calls", None)),
         "ttft_ms": getattr(item, "ttft_ms", None),
+        "cache_read_input_tokens": cache_count(item),
+        "cache_creation_input_tokens": cache_count(item, WRITE_FIELDS),
     }
     return payload
 
@@ -161,11 +167,15 @@ def _serialize_batch_result(res: Any) -> dict[str, Any]:
 
 def _deserialize_batch_result(payload: Mapping[str, Any]) -> SubprocessGenerationBatchResult:
     items: list[SubprocessGenerationItem] = []
-    for raw in payload.get("items", ()):
+    for raw in payload.get("items") or ():
+        if not isinstance(raw, Mapping):
+            continue
         items.append(
             SubprocessGenerationItem(
                 text=str(raw.get("text", "")),
                 parsed=raw.get("parsed"),
+                cache_read_input_tokens=raw.get("cache_read_input_tokens"),
+                cache_creation_input_tokens=raw.get("cache_creation_input_tokens"),
                 token_ids=[int(t) for t in (raw.get("token_ids") or ())],
                 prompt_tokens=int(raw.get("prompt_tokens", 0) or 0),
                 completion_tokens=int(raw.get("completion_tokens", 0) or 0),
@@ -582,6 +592,7 @@ class SubprocessIdleEngineManager:
         self._worker: _WorkerHandle | None = None
         self._generation: int = 0
         self._active_requests: int = 0
+        self._clearing_prefix_cache = False
         self._req_seq: int = 0
         self._attempt_seq: int = 0
         self._inflight_spawn: _SpawnAttempt | None = None
@@ -1097,6 +1108,9 @@ class SubprocessIdleEngineManager:
                 if self._closed:
                     raise RuntimeError("SubprocessIdleEngineManager is closed")
 
+                if self._clearing_prefix_cache:
+                    self._cv.wait()
+                    continue
                 if self._state == "READY" and self._worker is not None:
                     if self._worker.proc.poll() is None and not self._worker.dead.is_set():
                         self._active_requests += 1
@@ -1215,6 +1229,9 @@ class SubprocessIdleEngineManager:
             with self._cv:
                 if self._closed:
                     return None
+                if self._clearing_prefix_cache:
+                    self._cv.wait()
+                    continue
                 if self._state == "READY" and self._worker is not None:
                     if self._worker.proc.poll() is None and not self._worker.dead.is_set():
                         self._active_requests += 1
@@ -1501,6 +1518,25 @@ class SubprocessIdleEngineManager:
             res = self._run_rpc_on_handle(handle, "flush_to_disk")
             return int(res.get("flushed_segments", 0) or 0)
         finally:
+            self._release_worker_lease(handle, touch_activity=False)
+
+    def clear_prefix_cache(self, *, clear_disk: bool = False) -> dict[str, int] | None:
+        """Reserve an idle worker exclusively. Never load weights just to evict prefixes."""
+        with self._cv:
+            handle = self._worker
+            if self._closed or self._state != "READY" or handle is None or self._active_requests:
+                return None
+            self._clearing_prefix_cache = True
+            self._active_requests += 1
+        try:
+            result = self._run_rpc_on_handle(handle, "clear_prefix_cache", {"clear_disk": clear_disk})
+            if clear_disk:
+                with self._lock:
+                    self._last_disk_stats = {}
+            return {"freed_bytes": int(result["freed_bytes"])}
+        finally:
+            with self._cv:
+                self._clearing_prefix_cache = False
             self._release_worker_lease(handle, touch_activity=False)
 
     def prefix_tree_stats(self) -> dict[str, Any]:
@@ -2094,6 +2130,8 @@ def _run_worker_main(
 
         eff_prompts = list(prompts)
         call_kw = _filter_session_kw(fn, dict(req_kwargs))
+        if "fim_suffix" in call_kw and not _fn_has_explicit_kwarg(fn, "fim_suffix"):
+            raise ValueError("This model does not support fill-in-the-middle completion")
         raw_tools = call_kw.get("tools")
         if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(fn, "tools"):
             tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
@@ -2188,6 +2226,8 @@ def _run_worker_main(
             )
 
     def _handle_stream(req_id: int, messages: Any, req_kwargs: dict[str, Any]) -> None:
+        from fast_shared.cache_usage import READ_FIELDS, WRITE_FIELDS, cache_count
+
         cancel_ev = _register_cancel(req_id)
         try:
             if rolling_dispatcher is not None:
@@ -2229,6 +2269,8 @@ def _run_worker_main(
                                             "reasoning",
                                             "tool_calls",
                                             "prompt_tokens",
+                                            *READ_FIELDS,
+                                            *WRITE_FIELDS,
                                             "completion_tokens",
                                             "finish_reason",
                                         )
@@ -2256,6 +2298,12 @@ def _run_worker_main(
                         "completion_tokens": int(getattr(item, "completion_tokens", 0) or 0),
                         "finish_reason": str(getattr(item, "finish_reason", "stop") or "stop"),
                     }
+                    for fields in (READ_FIELDS, WRITE_FIELDS):
+                        count = cache_count(item, fields)
+                        if count is None:
+                            count = cache_count(getattr(res, "stats", None), fields)
+                        if count is not None:
+                            chunk_out[fields[0]] = count
                     reasoning = getattr(item, "reasoning", None)
                     if reasoning:
                         chunk_out["reasoning"] = str(reasoning)
@@ -2430,6 +2478,13 @@ def _run_worker_main(
                     "chunk_tokens": meta["chunk_tokens"],
                     "has_disk_store": meta["has_disk_store"],
                 }
+            elif cmd == "clear_prefix_cache":
+                with engine_lock:
+                    clear = getattr(engine, "clear_prefix_cache", None)
+                    if not callable(clear):
+                        raise ValueError("Engine does not implement cache eviction")
+                    freed = clear(clear_disk=bool(req.get("clear_disk")))
+                result = {"freed_bytes": int(freed)}
             elif cmd == "prefix_tree_stats":
                 trees = _discover_local_prefix_trees(engine, rolling_dispatcher)
                 meta = _prefix_meta()
@@ -2499,6 +2554,7 @@ def _run_worker_main(
                     clean_ds = _sanitize_disk_stats(ds.stats())
                     for dk, dv in clean_ds.items():
                         disk_totals[dk] = disk_totals.get(dk, 0) + dv
+                agg_stats.update(disk_totals)
                 result = {
                     "tree_count": meta["count"],
                     "chunk_tokens": meta["chunk_tokens"],
@@ -2590,6 +2646,7 @@ def _run_worker_main(
                 "flush_to_disk",
                 "configure_prefix_disk",
                 "prefix_tree_stats",
+                "clear_prefix_cache",
             ):
                 _spawn_req_thread(_handle_rpc, (req_id, str(cmd), req))
             else:

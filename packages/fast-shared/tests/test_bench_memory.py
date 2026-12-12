@@ -511,6 +511,8 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch
 
 def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify `interleaved_abba` automatically flags out-of-cache >1.05x DRAM BW without touching GPU."""
+    # A bench worker enables GPU warmup for its real hardware tests. These arms use a CPU stub.
+    monkeypatch.delenv("FAST_WORKER_DVFS_PREWARM", raising=False)
     import sys
     import types
     import warnings

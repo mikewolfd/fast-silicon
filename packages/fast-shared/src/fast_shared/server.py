@@ -980,6 +980,27 @@ def _format_sse_tool_calls(
     return formatted
 
 
+def _token_usage(prompt: int, completion: int, cached: int) -> dict[str, Any]:
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {"cached_tokens": min(prompt, max(0, cached))},
+    }
+
+
+def _completion_usage(items: Sequence[Any], stats: Mapping[str, Any] | None) -> dict[str, Any]:
+    from .cache_usage import cache_count
+
+    prompt = sum(int(it.prompt_tokens) for it in items)
+    completion = sum(int(it.completion_tokens) for it in items)
+    counts = [cache_count(it) for it in items]
+    cached = sum(count or 0 for count in counts)
+    if all(count is None for count in counts):
+        cached = cache_count(stats) or 0
+    return _token_usage(prompt, completion, cached)
+
+
 def build_chat_completion(
     req_model: str,
     item: Any,
@@ -999,22 +1020,7 @@ def build_chat_completion(
     reasoning = getattr(item, "reasoning", None)
     if reasoning:
         msg["reasoning"] = reasoning
-    usage_obj: dict[str, Any] = {
-        "prompt_tokens": int(item.prompt_tokens),
-        "completion_tokens": int(item.completion_tokens),
-        "total_tokens": int(item.prompt_tokens + item.completion_tokens),
-    }
-    if isinstance(stats, Mapping):
-        raw_cached = stats.get(
-            "cache_read_input_tokens",
-            stats.get("reused_tokens", stats.get("prefix_reused_tokens", 0)),
-        )
-        try:
-            cached_toks = max(0, int(raw_cached or 0))
-        except (TypeError, ValueError):
-            cached_toks = 0
-        if cached_toks > 0:
-            usage_obj["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, int(item.prompt_tokens))}
+    usage_obj = _completion_usage([item], stats)
     payload: dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion",
@@ -1042,8 +1048,6 @@ def build_text_completion(
     extra_key: str | None = None,
 ) -> dict[str, Any]:
     """Format an OpenAI `/v1/completions` JSON response (single or batched prompts)."""
-    prompt_toks = sum(int(it.prompt_tokens) for it in items)
-    comp_toks = sum(int(it.completion_tokens) for it in items)
     payload: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex[:12]}",
         "object": "text_completion",
@@ -1053,11 +1057,7 @@ def build_text_completion(
             {"index": i, "text": it.text, "finish_reason": it.finish_reason}
             for i, it in enumerate(items)
         ],
-        "usage": {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": comp_toks,
-            "total_tokens": prompt_toks + comp_toks,
-        },
+        "usage": _completion_usage(items, stats),
     }
     if extra_key and stats is not None:
         payload[extra_key] = stats
@@ -1151,30 +1151,14 @@ def iter_chat_sse_events(
             "ttft_ms": ttft_ms,
         }
         if include_usage:
-            usage_ev: dict[str, Any] = {
-                "prompt_tokens": prompt_toks,
-                "completion_tokens": comp_toks,
-                "total_tokens": prompt_toks + comp_toks,
-            }
-            cached_toks = 0
-            if stats_out is not None:
-                raw_c = stats_out.get(
-                    "cache_read_input_tokens",
-                    stats_out.get("reused_tokens", stats_out.get("prefix_reused_tokens", 0)),
-                )
-                try:
-                    cached_toks = max(0, int(raw_c or 0))
-                except (TypeError, ValueError):
-                    cached_toks = 0
-            if cached_toks > 0:
-                usage_ev["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, prompt_toks)}
-            final_ev["usage"] = usage_ev
+            final_ev["usage"] = _completion_usage([item], stats_out)
         yield final_ev
         return
 
     # Incremental token generator / iterable path
     ttft_ms_opt: float | None = None
     prompt_toks = 0
+    cached_tokens = 0
     explicit_comp_toks: int | None = None
     streamed_chunks = 0
     finish_reason = "stop"
@@ -1197,7 +1181,11 @@ def iter_chat_sse_events(
             yield from first_chunks
             yield from it_stream
 
+        from .cache_usage import cache_count
+
         for raw_chunk in _iter_peeked_stream():
+            # Backends may repeat the same request count on the first and final frames.
+            cached_tokens = max(cached_tokens, cache_count(raw_chunk) or 0)
             delta_text: str | None = None
             reasoning_text: str | None = None
             tool_calls_chunk: list[Mapping[str, Any]] | None = None
@@ -1300,6 +1288,7 @@ def iter_chat_sse_events(
                 "total_ms": total_ms,
                 "prompt_tokens": prompt_toks,
                 "completion_tokens": eff_comp_toks,
+                "cache_read_input_tokens": min(prompt_toks, cached_tokens),
                 "finish_reason": finish_reason,
                 "streaming": True,
             }
@@ -1314,11 +1303,7 @@ def iter_chat_sse_events(
         "ttft_ms": eff_ttft_ms,
     }
     if include_usage:
-        end_ev["usage"] = {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": eff_comp_toks,
-            "total_tokens": prompt_toks + eff_comp_toks,
-        }
+        end_ev["usage"] = _token_usage(prompt_toks, eff_comp_toks, cached_tokens)
     yield end_ev
 
 
@@ -1327,6 +1312,7 @@ def iter_completion_sse_events(
     items: list[Any],
     *,
     include_usage: bool = False,
+    stats: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build OpenAI `text_completion` SSE events from generated item(s)."""
     cmpl_id = f"cmpl-{uuid.uuid4().hex[:12]}"
@@ -1344,13 +1330,7 @@ def iter_completion_sse_events(
         }
     ]
     if include_usage:
-        prompt_toks = sum(int(it.prompt_tokens) for it in items)
-        comp_toks = sum(int(it.completion_tokens) for it in items)
-        events[0]["usage"] = {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": comp_toks,
-            "total_tokens": prompt_toks + comp_toks,
-        }
+        events[0]["usage"] = _completion_usage(items, stats)
     return events
 
 
@@ -1381,6 +1361,20 @@ def schema_cache_key(schema: Any) -> str | None:
         return schema
     canonical = _canonicalize_schema_for_key(schema)
     return json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
+
+
+def _completion_kwargs(req: dict[str, Any], engine: Any, default_ws: Any) -> dict[str, Any]:
+    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+    kw.pop("max_soft_tokens", None)
+    kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+    suffix = req.get("suffix")
+    if suffix is not None:
+        if not isinstance(suffix, str):
+            raise ValueError("suffix must be a string")
+        if not getattr(engine, "supports_infill", False) and not _fn_has_explicit_kwarg(engine.generate_batch, "fim_suffix"):
+            raise ValueError("This model does not support fill-in-the-middle completion")
+        kw.update(fim_suffix=suffix, use_chat_template=False)
+    return kw
 
 
 def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSET) -> dict[str, Any]:
@@ -2996,7 +2990,9 @@ class ChatMicroBatcher:
                     clear_mlx_arena(256)
                 if len(res.items) != len(flat_prompts):
                     raise RuntimeError(f"Expected {len(flat_prompts)} items from generate_batch, got {len(res.items)}")
-                base_stats = dict(getattr(res, "stats", {}) or {})
+                from .cache_usage import client_stats
+
+                base_stats = client_stats(getattr(res, "stats", None), len(batch))
                 base_stats["coalesced_batch_size"] = len(flat_prompts)
                 base_stats["batch_max_tokens"] = batch_max_tokens
                 if is_multimodal:
@@ -3298,13 +3294,11 @@ class OpenAIChatAdapter:
             return 400, {"error": {"message": "`prompt` must be a non-empty string or list of strings", "type": "invalid_request_error"}}, False
 
         req_model = str(req.get("model") or model_name or self.model_name)
-        kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
-        kw.pop("max_soft_tokens", None)
-        kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+        kw = _completion_kwargs(req, self.engine, self.default_whitespace_flexible)
         items, stats = self.batcher.submit_prompts(prompts, **kw)
         if bool(req.get("stream", False)):
             sopts = req.get("stream_options") or {}
-            return 200, iter_completion_sse_events(req_model, items, include_usage=bool(sopts.get("include_usage", False))), True
+            return 200, iter_completion_sse_events(req_model, items, stats=stats, include_usage=bool(sopts.get("include_usage", False))), True
         return 200, build_text_completion(req_model, items, stats=stats, extra_key=self.extra_key), False
 
 
@@ -3577,9 +3571,7 @@ def dispatch_completion(
 
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
-    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
-    kw.pop("max_soft_tokens", None)
-    kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+    kw = _completion_kwargs(req, engine_or_adapter, default_ws)
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     with eng_lock:
         res = engine_or_adapter.generate_batch(prompts, **kw)
@@ -3587,7 +3579,7 @@ def dispatch_completion(
     stream = bool(req.get("stream", False))
     if stream:
         sopts = req.get("stream_options") or {}
-        return 200, iter_completion_sse_events(eff_model, res.items, include_usage=bool(sopts.get("include_usage", False))), True
+        return 200, iter_completion_sse_events(eff_model, res.items, stats=res.stats, include_usage=bool(sopts.get("include_usage", False))), True
     return 200, build_text_completion(eff_model, res.items, stats=res.stats, extra_key=extra_key), False
 
 
@@ -3623,6 +3615,31 @@ def _resolve_route_target(
         )
     chosen = default_id if (default_id and default_id in registry) else next(iter(registry))
     return chosen, registry[chosen], None
+
+
+def _cache_summary(engine: Any) -> dict[str, Any]:
+    """Return numeric prefix counters only. Cold workers must stay cold."""
+    get_stats = getattr(engine, "prefix_tree_stats", None)
+    status = engine.status()
+    result = {"state": status["state"], "generation": status.get("generation")}
+    if not status.get("loaded") or not callable(get_stats):
+        return result
+    stats = get_stats()
+    keys = (
+        "bytes_held", "byte_budget", "chunk_tokens", "node_count", "hits", "misses",
+        "reused_tokens", "evicted_nodes", "pinned_bytes_held", "disk_bytes_held",
+        "disk_byte_budget", "disk_entries", "disk_hits", "disk_misses", "disk_evictions",
+        "disk_writes", "disk_corruptions",
+    )
+    for key in keys:
+        if isinstance(stats.get(key), int):
+            result[key] = stats[key]
+    for prefix in ("", "disk_"):
+        if prefix + "hits" in result:
+            hits = result[prefix + "hits"]
+            lookups = hits + result.get(prefix + "misses", 0)
+            result[prefix + "hit_rate"] = hits / lookups if lookups else 0.0
+    return result
 
 
 def make_unified_handler(
@@ -3710,6 +3727,13 @@ def make_unified_handler(
                 if agx_snap is not None:
                     health_payload["agx_telemetry"] = agx_snap
             self._send_json(200, health_payload)
+        elif self.path == "/v1/cache":
+            try:
+                models = {mid: _cache_summary(lifecycle_map[mid]) for mid in chat_map if mid in lifecycle_map}
+            except (RuntimeError, TimeoutError, OSError):
+                self._send_error(503, "Unable to read model cache statistics")
+                return
+            self._send_json(200, {"models": models})
         elif lifecycle_map and self.path == "/v1/lifecycle":
             self._send_json(
                 200,
@@ -3738,6 +3762,36 @@ def make_unified_handler(
             self._send_error(404, f"Not found: {self.path}")
 
     def do_POST(self: JsonHTTPHandler) -> None:
+        if self.path == "/v1/cache/evict":
+            body = self._read_optional_json_body()
+            if body is None:
+                return
+            model = body.get("model")
+            clear_disk = body.get("clear_disk", False)
+            if not isinstance(model, str) or not model.strip() or not isinstance(clear_disk, bool):
+                self._send_error(400, "Expected a model name and optional boolean clear_disk")
+                return
+            mid, _, err = _resolve_route_target(chat_map, None, model, "chat", aliases=aliases)
+            if err is not None:
+                self._send_json(*err)
+                return
+            clear = getattr(lifecycle_map.get(mid), "clear_prefix_cache", None)
+            if not callable(clear):
+                self._send_error(501, "Cache eviction unavailable for this model")
+                return
+            try:
+                result = clear(clear_disk=clear_disk)
+            except ValueError as exc:
+                self._send_error(501, str(exc))
+                return
+            except (RuntimeError, TimeoutError, OSError):
+                self._send_error(503, "Model cache eviction failed")
+                return
+            if result is None:
+                self._send_error(409, "Cache eviction requires a loaded, idle worker")
+                return
+            self._send_json(200, {"model": mid, "clear_disk": clear_disk, **result})
+            return
         if lifecycle_map and self.path == "/v1/lifecycle/evict":
             body = self._read_optional_json_body()
             if body is None:

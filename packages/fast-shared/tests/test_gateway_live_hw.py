@@ -1,6 +1,8 @@
-"""Exercise the installed full-silicon CLI with staged Gemma 4 and BGE Small weights."""
+"""Exercise the installed full-silicon CLI with staged Gemma 4, Qwen3.5 and BGE Small weights."""
 from __future__ import annotations
 
+import ast
+from contextlib import contextmanager
 import http.client
 import json
 import math
@@ -9,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import signal
+from statistics import median
 import subprocess
 import sys
 import time
@@ -26,14 +29,14 @@ ROUTES = {
     "HEAD": "/ /api/blobs/{id}",
     "OPTIONS": "/api/chat",
     "GET": ("/ /health /api/version /api/tags /api/ps /v1/models /v1/models/{id} "
-            "/v1/lifecycle /v1/responses/{id} /v1/files /v1/files/{id} /v1/files/{id}/content "
+            "/v1/cache /v1/lifecycle /v1/responses/{id} /v1/files /v1/files/{id} /v1/files/{id}/content "
             "/v1/batches /v1/batches/{id} /v1/messages/batches /v1/messages/batches/{id} "
             "/v1/messages/batches/{id}/results"),
     "POST": ("/api/show /api/chat /api/generate /api/embed /api/embeddings /api/blobs/{id} "
              "/api/pull /api/push /api/create /api/copy /v1/chat/completions /v1/completions "
              "/v1/embeddings /v1/responses /v1/messages /v1/messages/count_tokens /v1/files "
              "/v1/batches /v1/batches/{id}/cancel /v1/messages/batches "
-             "/v1/messages/batches/{id}/cancel /v1/lifecycle/evict"),
+             "/v1/messages/batches/{id}/cancel /v1/lifecycle/evict /v1/cache/evict"),
     "DELETE": "/api/delete /v1/files/{id} /v1/messages/batches/{id} /v1/responses/{id} /v1/sessions/{id}",
 }
 MESSAGES = [{"role": "user", "content": "Say hello."}]
@@ -79,8 +82,8 @@ class Client:
             time.sleep(0.1)
 
 
-@pytest.fixture
-def gateway(tmp_path):
+@contextmanager
+def running_gateway(tmp_path, models, *options):
     cli = Path(sys.executable).with_name("full-silicon")
     # Run the installed entry point in its own interpreter. Check sys.modules in
     # that same process after shutdown, including imports made while serving.
@@ -93,9 +96,11 @@ def gateway(tmp_path):
     log = tmp_path / "gateway.log"
     with log.open("w") as output:
         process = subprocess.Popen(
-            [sys.executable, "-c", launcher, str(cli), "serve", "--models", "gemma4,bge-small",
+            [sys.executable, "-c", launcher, str(cli), "serve", "--models", models,
              "--port", "0", "--batch-executor", "local", "--batch-storage-dir", str(tmp_path / "batch"),
-             "--idle-unload-sec", "0"],
+             "--idle-unload-sec", "0", *options,
+             # The suite already holds the fast-worker GPU reservation.
+             "--no-fast-worker-guard"],
             stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
         )
         try:
@@ -117,6 +122,12 @@ def gateway(tmp_path):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             assert process.returncode == 0, log.read_text()
+
+
+@pytest.fixture
+def gateway(tmp_path):
+    with running_gateway(tmp_path, "gemma4,bge-small") as client:
+        yield client
 
 
 def check_vectors(vectors):
@@ -249,8 +260,16 @@ def check_batches(c):
 def test_every_gateway_route_with_staged_models(gateway):
     c = gateway
     check_discovery(c)
+    cache = c.json("GET", "/v1/cache")["models"]
+    assert set(cache) == {"gemma4"} and cache["gemma4"]["state"] == "UNLOADED"
+    for body, status in [({}, 400), ({"model": "gemma4", "clear_disk": 1}, 400),
+                         ({"model": "missing"}, 404), ({"model": "gemma4"}, 409)]:
+        c.raw("POST", "/v1/cache/evict", body, status=status)
+    assert not c.json("GET", "/api/ps")["models"]
     check_inference(c)
     check_batches(c)
+    result = c.json("POST", "/v1/cache/evict", {"model": "gemma4:latest"})
+    assert result["model"] == "gemma4" and result["clear_disk"] is False
     assert len(c.json("GET", "/api/ps")["models"]) == 2
     from fast_worker.eviction import IdleEvictHttpHook
 
@@ -267,3 +286,102 @@ def test_every_gateway_route_with_staged_models(gateway):
                for v in c.json("GET", "/v1/lifecycle")["models"].values())
     expected = {(method, route) for method, routes in ROUTES.items() for route in routes.split()}
     assert c.seen == expected
+
+
+def timed_chat(client, content):
+    """Measure the first content arriving over HTTP, ignoring role and usage frames."""
+    conn = http.client.HTTPConnection("127.0.0.1", client.port, timeout=120)
+    body = json.dumps({**CHAT, "messages": [{"role": "user", "content": content}],
+                       "stream": True, "stream_options": {"include_usage": True}})
+    output, first, usage = [], None, None
+    try:
+        start = time.perf_counter()
+        conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        assert response.status == 200, response.read()
+        for line in response:
+            if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
+                continue
+            frame = json.loads(line[6:])
+            if frame.get("usage"):
+                usage = frame["usage"]
+            for choice in frame["choices"]:
+                text = choice["delta"].get("content")
+                if text:
+                    if first is None:
+                        first = time.perf_counter() - start
+                    output.append(text)
+    finally:
+        conn.close()
+    assert first and usage, (first, usage, output)
+    return "".join(output), usage["prompt_tokens_details"]["cached_tokens"], first
+
+
+def test_coding_cache_reuse_and_recovery(tmp_path):
+    options = ("--prefix-disk-dir", str(tmp_path / "prefix"), "--prefix-disk-budget-mb", "1024")
+    code = "".join(f"VALUE_{i} = {i}\n" for i in range(320))
+    prompt = f"Python code:\n{code}\nprint(6 * 7)\nWhat does this print? Answer only the number."
+    model = {"model": "gemma4"}
+    with running_gateway(tmp_path, "gemma4", *options) as c:
+        timed_chat(c, "Say hello.")
+        cold, warm = [], []
+        for _ in range(3):
+            c.json("POST", "/v1/cache/evict", {**model, "clear_disk": True})
+            answer, cached, elapsed = timed_chat(c, prompt)
+            assert answer.strip() == "42" and cached == 0
+            cold.append(elapsed)
+            # The default policy admits a prefix after its second sighting.
+            for _ in range(2):
+                repeated, reused, elapsed = timed_chat(c, prompt)
+                assert repeated == answer
+            assert reused >= 2048
+            warm.append(elapsed)
+            stats = c.json("GET", "/v1/cache")["models"]["gemma4"]
+            assert 0 < stats["bytes_held"] <= stats["byte_budget"] and 0 < stats["hit_rate"] <= 1
+        assert median(warm) < median(cold), (cold, warm)
+        assert c.json("POST", "/v1/lifecycle/evict", model)["evicted"]["gemma4"]
+        def verify_restore(client):
+            text, reused, _ = timed_chat(client, prompt)
+            stats = client.json("GET", "/v1/cache")["models"]["gemma4"]
+            assert text == answer and reused >= 2048 and stats["disk_hits"] > 0
+            assert 0 < stats["disk_bytes_held"] <= stats["disk_byte_budget"]
+
+        verify_restore(c)
+    with running_gateway(tmp_path, "gemma4", *options) as c:
+        verify_restore(c)
+        c.json("POST", "/v1/cache/evict", {**model, "clear_disk": True})
+        assert timed_chat(c, prompt)[1] == 0
+
+
+def test_code_completions_across_keystrokes(tmp_path):
+    prefix = "# This file contains math helpers.\n" * 80 + "def combine(a, b):\n    return ("
+
+    def check_insertion(before, text, after, op):
+        # Parse the actual edit without executing model-generated code.
+        tree = ast.parse(before + text + after)
+        expected = ast.parse(f"def combine(a, b):\n    return a {op} b\n" + after[1:])
+        assert ast.dump(tree) == ast.dump(expected), text
+
+    with running_gateway(tmp_path, "qwen3") as c:
+        addition = ")\n\nassert combine(2, 3) == 5\n"
+        product = ")\n\nassert combine(2, 3) == 6\n"
+        req = {"model": "qwen3", "prompt": prefix, "suffix": addition, "temperature": 0, "max_tokens": 10}
+        first = c.json("POST", "/v1/completions", req)
+        check_insertion(prefix, first["choices"][0]["text"], addition, "+")
+        assert first["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+        typed = prefix + " "
+        _, stream = c.raw("POST", "/v1/completions",
+                          {**req, "prompt": typed, "stream": True, "stream_options": {"include_usage": True}})
+        frames = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: {")]
+        check_insertion(typed, "".join(ch["text"] for frame in frames for ch in frame["choices"]), addition, "+")
+        assert frames[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] >= 512
+
+        # Change only the code after the cursor. The result must now multiply.
+        ollama = {"model": "qwen3", "prompt": typed, "suffix": product,
+                  "options": {"temperature": 0, "num_predict": 10}}
+        result = c.json("POST", "/api/generate", {**ollama, "stream": False})
+        check_insertion(typed, result["response"], product, "*")
+        assert result["prompt_eval_cached_count"] >= 512
+        rows = c.rows("POST", "/api/generate", {**ollama, "stream": True, "prompt": prefix})
+        check_insertion(prefix, "".join(row["response"] for row in rows), product, "*")
+        assert rows[-1]["done"] and rows[-1]["prompt_eval_cached_count"] >= 512

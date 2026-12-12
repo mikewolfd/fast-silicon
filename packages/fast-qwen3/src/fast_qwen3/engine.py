@@ -887,6 +887,18 @@ class FastQwen3Engine:
         finally:
             self._active_stream = False
 
+    def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
+        """Release cached prompt state without unloading model weights."""
+        with self._engine_lock():
+            self._check_no_active_stream("clear_prefix_cache")
+            self._prefix_cache.clear()
+            if self.prefix_tree is None:
+                return 0
+            freed = self.prefix_tree.clear()
+            if clear_disk and self.prefix_tree.disk_store is not None:
+                self.prefix_tree.disk_store.clear()
+            return freed
+
     def _on_memory_shed(self, *_args: Any) -> None:
         with self._engine_lock():
             self._grammar_cache.clear()
@@ -1161,6 +1173,8 @@ class FastQwen3Engine:
         use_kvi8: bool | str,
         limit: int,
         sightings: int = 1,
+        prefix_profile: str = "auto",
+        request_stats: dict[str, Any] | None = None,
     ) -> tuple[list[DeltaSlotCache | GrowingKVCache], int]:
         """Restore longest cached `PrefixTree` branch and atomically publish newly crossed `256`-tok chunks."""
         ptree = self.prefix_tree
@@ -1211,6 +1225,8 @@ class FastQwen3Engine:
                     entry.append_chunk_payloads([ch[kv_idx] for ch in match.chunks])
                     kv_idx += 1
             start_pos = match.reused_tokens
+            if request_stats is not None:
+                request_stats["cache_read_input_tokens"] = int(start_pos)
             parent_key: str | None = match.keys[-1]
             depth = len(match.keys)
             should_write = bool(ptree.should_write_snapshots()) and n_full_chunks > depth
@@ -1222,7 +1238,7 @@ class FastQwen3Engine:
             if n_full_chunks > 0:
                 admit_fn = getattr(ptree, "admit_prefix", None)
                 should_write = (
-                    bool(admit_fn(ids_list, profile="auto", sightings=sightings))
+                    bool(admit_fn(ids_list, profile=prefix_profile, sightings=sightings))
                     if callable(admit_fn)
                     else bool(ptree.should_write_snapshots())
                 )
@@ -2046,6 +2062,8 @@ class FastQwen3Engine:
         suffix_ids: list[int],
         max_tokens: int,
         extra_tail_ids: Sequence[int] = (),
+        prefix_profile: str = "auto",
+        request_stats: dict[str, Any] | None = None,
     ) -> tuple[list[DeltaSlotCache | GrowingKVCache], mx.array, list[int]]:
         """Prefill `B=1` using `prefix_snap` (`>=32` LCP), `PrefixTree` (`256`-tok chunks), or cold chunked publish."""
         ext = [int(t) for t in extra_tail_ids]
@@ -2068,6 +2086,8 @@ class FastQwen3Engine:
             kv_alloc=kv_alloc,
             use_kvi8=use_kvi8,
             limit=max(0, len(prompt_ids) - 1),
+            prefix_profile=prefix_profile,
+            request_stats=request_stats,
         )
         tail_ids = list(prompt_ids[start_pos:]) + ext
         hidden = self._prefill_tail_chunked(cache, tail_ids)
@@ -2097,6 +2117,7 @@ class FastQwen3Engine:
         session_id: str | None = None,
         allow_ff_jump: bool = False,
         allow_session_suffix: bool = True,
+        prefix_profile: str = "auto",
         spec_stats: dict[str, Any] | None = None,
         suffix_cascade: bool | str | None = None,
         suffix_max_draft_k: int | None = None,
@@ -2227,6 +2248,8 @@ class FastQwen3Engine:
                 suffix_ids=suffix_ids,
                 max_tokens=eff_max_tokens,
                 extra_tail_ids=folded_ff,
+                prefix_profile=prefix_profile,
+                request_stats=spec_stats,
             )
         last_h = hidden[:, -1:, :]
         logits: mx.array | None = None
@@ -3592,6 +3615,7 @@ class FastQwen3Engine:
         session_id: str | None = None,
         allow_ff_jump: bool = False,
         allow_session_suffix: bool = True,
+        prefix_profile: str = "auto",
         spec_stats: dict[str, Any] | None = None,
         suffix_cascade: bool | str | None = None,
         suffix_max_draft_k: int | None = None,
@@ -3624,6 +3648,7 @@ class FastQwen3Engine:
             session_id=session_id,
             allow_ff_jump=allow_ff_jump,
             allow_session_suffix=allow_session_suffix,
+            prefix_profile=prefix_profile,
             spec_stats=spec_stats,
             suffix_cascade=suffix_cascade,
             suffix_max_draft_k=suffix_max_draft_k,
@@ -3997,6 +4022,8 @@ class FastQwen3Engine:
         self,
         prompts: Sequence[PromptInput],
         *,
+        use_chat_template: bool = True,
+        fim_suffix: str | None = None,
         images: Sequence[Any] | None = None,
         system_prompt: str | None = None,
         json_schema: str | Mapping[str, Any] | None = None,
@@ -4042,6 +4069,15 @@ class FastQwen3Engine:
             _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
         _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
+        if fim_suffix is not None:
+            if not isinstance(fim_suffix, str):
+                raise ValueError("suffix must be a string")
+            use_chat_template = False
+        if not use_chat_template:
+            if images is not None or system_prompt or not all(isinstance(p, str) for p in prompts):
+                raise ValueError("Raw completions require plain text prompts")
+            enable_thinking = False
+            thinking_budget_tokens = 0
         n_docs = len(prompts)
         if per_doc_grammars is not None and len(per_doc_grammars) != n_docs:
             raise ValueError(f"per_doc_grammars len {len(per_doc_grammars)} != prompts len {n_docs}")
@@ -4266,14 +4302,15 @@ class FastQwen3Engine:
                             telemetry=mm_res.telemetry,
                         )
             else:
-                encoded = [
-                    self.tokenizer.encode_chat(
-                        p,
-                        system_prompt=system_prompt,
-                        enable_thinking=use_two_phase,
-                    )
-                    for p in prompts
-                ]
+                if fim_suffix is not None:
+                    encoded = [self.tokenizer.encode_infill(p, fim_suffix) for p in prompts]
+                elif not use_chat_template:
+                    encoded = [self.tokenizer.encode(p) for p in prompts]
+                else:
+                    encoded = [
+                        self.tokenizer.encode_chat(p, system_prompt=system_prompt, enable_thinking=use_two_phase)
+                        for p in prompts
+                    ]
 
                 sys_prefix_ids: list[int] = (
                     self.tokenizer.encode(
@@ -4339,6 +4376,8 @@ class FastQwen3Engine:
                         suf_i = encoded[idx][len(sys_prefix_ids) :] if b1_snap is not None else encoded[idx]
                         results[idx] = self._decode_single(
                             encoded[idx],
+                            # Cache full chunks on the first keystroke. Keep normal disk admission.
+                            prefix_profile="interactive" if not use_chat_template and n_docs == 1 else "auto",
                             prefix_snap=b1_snap,
                             suffix_ids=suf_i,
                             gram=grammars[idx],

@@ -54,12 +54,14 @@ from fast_shared.worker_bridge import (
     deserialize_batch_result,
     extract_batch_chunk_target,
 )
+from fast_shared.cache_usage import client_stats
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
     _UNSET,
     _filter_supported_kwargs,
     _fn_has_explicit_kwarg,
+    _completion_kwargs,
     _gen_kwargs,
     _resolve_route_target,
     build_chat_completion,
@@ -1234,7 +1236,7 @@ class BatchManager:
                         kind="chat",
                     )
                     res_items = list(res.items)
-                    res_stats = dict(getattr(res, "stats", {}) or {})
+                    res_stats = client_stats(getattr(res, "stats", None), len(chunk))
                     if len(res_items) != len(chunk):
                         raise RuntimeError(f"generate_batch returned {len(res_items)} items for {len(chunk)} prompts")
                     for (it_idx, it_cid, req_lbl, _, _), gen_item in zip(chunk, res_items):
@@ -1312,9 +1314,7 @@ class BatchManager:
             if isinstance(prompt, str) and callable(gen_batch_fn):
                 try:
                     default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
-                    kw = _gen_kwargs(body, default_whitespace_flexible=default_ws)
-                    kw.pop("max_soft_tokens", None)
-                    kw["use_chat_template"] = bool(body.get("use_chat_template", True))
+                    kw = _completion_kwargs(body, engine, default_ws)
                     eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
                     sig = _kwarg_signature(eff_kw)
                 except Exception as exc:
@@ -1354,7 +1354,7 @@ class BatchManager:
                     res_items = list(res.items)
                     if len(res_items) != len(chunk):
                         raise RuntimeError(f"generate_batch returned {len(res_items)} items for {len(chunk)} prompts")
-                    res_stats = dict(getattr(res, "stats", {}) or {})
+                    res_stats = client_stats(getattr(res, "stats", None), len(chunk))
                     for (it_idx, it_cid, req_lbl, _, _), gen_item in zip(chunk, res_items):
                         payload = build_text_completion(req_lbl, [gen_item], stats=res_stats, extra_key=extra_key)
                         self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=200, body=payload)
@@ -1491,7 +1491,7 @@ class BatchManager:
                     res_items = list(res.items)
                     if len(res_items) != len(chunk):
                         raise RuntimeError(f"generate_batch returned {len(res_items)} items for {len(chunk)} prompts")
-                    res_stats = dict(getattr(res, "stats", {}) or {})
+                    res_stats = client_stats(getattr(res, "stats", None), len(chunk))
                     now_ts = int(time.time())
                     for (it_idx, it_cid, req_lbl, translated, _, _), gen_item in zip(chunk, res_items):
                         oai_pl = build_chat_completion(req_lbl, gen_item, stats=res_stats)
@@ -1664,7 +1664,7 @@ class BatchManager:
                     res_items = list(res.items)
                     if len(res_items) != len(chunk):
                         raise RuntimeError(f"generate_batch returned {len(res_items)} items for {len(chunk)} prompts")
-                    res_stats = dict(getattr(res, "stats", {}) or {})
+                    res_stats = client_stats(getattr(res, "stats", None), len(chunk))
                     for (it_idx, it_cid, translated, _, _), gen_item in zip(chunk, res_items):
                         msg_obj, _ = build_anthropic_message(
                             translated.model,

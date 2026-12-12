@@ -1961,3 +1961,66 @@ def test_unversioned_gateway_inference_routes() -> None:
         assert call("GET", f"/responses/{rid}")["id"] == rid
         assert call("DELETE", f"/responses/{rid}")["deleted"]
         assert call("DELETE", "/sessions/alias-session")["session_id"] == "alias-session"
+
+
+def test_cache_usage_across_gateway_protocols() -> None:
+    class CachedEngine(_RecordingChatEngine):
+        def generate_chat_stream(self, messages, **kw):
+            yield {"delta": "answer", "prompt_tokens": 32, "reused_tokens": 12}
+            yield {"finish_reason": "stop", "completion_tokens": 1, "cache_read_input_tokens": 12}
+
+        def generate_batch(self, prompts, **kw):
+            result = super().generate_batch(prompts, **kw)
+            result.stats["prefix_reused_tokens"] = 12
+            return result
+
+    engine = CachedEngine(model_name="cached")
+    with UnifiedOpenAIServer(chat_engines={"cached": OpenAIChatAdapter(engine, model_name="cached")},
+                             port=0, mlx_cache_limit_mb=None, use_wired_limit=False,
+                             include_agx_telemetry=False) as srv:
+        def post(path, body, status=200):
+            code, _, raw = _http_call(srv.host, srv.port, "POST", path, json_body={"model": "cached", **body})
+            assert code == status, (path, raw)
+            return raw
+
+        chat = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8}
+        text = {"prompt": "hello", "max_tokens": 8}
+        for path, body in [("/v1/chat/completions", chat), ("/v1/completions", text)]:
+            result = json.loads(post(path, body))
+            assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 12
+            raw = post(path, {**body, "stream": True, "stream_options": {"include_usage": True}})
+            frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+            assert frames[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 12
+        for path, body in [("/api/chat", chat), ("/api/generate", text)]:
+            for stream in (True, False):
+                raw = post(path, {**body, "stream": stream})
+                assert _parse_ndjson(raw)[-1]["prompt_eval_cached_count"] == 12
+        response = {"input": "hello"}
+        result = json.loads(post("/v1/responses", response))
+        assert result["usage"]["input_tokens_details"]["cached_tokens"] == 12
+        events = dict(_parse_typed_sse(post("/v1/responses", {**response, "stream": True})))
+        assert events["response.completed"]["response"]["usage"]["input_tokens_details"]["cached_tokens"] == 12
+        result = json.loads(post("/v1/messages", chat))
+        assert result["usage"]["cache_read_input_tokens"] == 12
+        events = dict(_parse_typed_sse(post("/v1/messages", {**chat, "stream": True})))
+        assert events["message_start"]["message"]["usage"]["cache_read_input_tokens"] == 12
+        for path in ("/v1/completions", "/api/generate"):
+            for suffix in (123, "end"):
+                assert b"error" in post(path, {**text, "suffix": suffix}, 400)
+
+
+def test_worker_cache_counts_are_per_request() -> None:
+    from fast_shared.cache_usage import client_stats
+    from fast_shared.idle_evict import _serialize_batch_result
+    from fast_shared.server import build_text_completion
+    from fast_shared.worker_bridge import deserialize_batch_result
+
+    items = [_MockGenItem(text="x"), _MockGenItem(text="y")]
+    items[0].cached_tokens = 7
+    items[1].cached_tokens = 0
+    result = deserialize_batch_result(_serialize_batch_result(_MockBatchResult(items, {"reused_tokens": 7})))
+    stats = client_stats(result.stats, 2)
+    assert "reused_tokens" not in stats
+    for item, expected in zip(result.items, (7, 0)):
+        response = build_text_completion("test", [item], stats=stats)
+        assert response["usage"]["prompt_tokens_details"]["cached_tokens"] == expected

@@ -34,7 +34,8 @@ import uuid
 from fast_shared.idle_evict import (
     CapacityExhaustedError,
     SubprocessGenerationBatchResult,
-    SubprocessGenerationItem,
+    _deserialize_batch_result,
+    _serialize_generation_item,
     _json_safe,
 )
 
@@ -517,47 +518,9 @@ def _import_factory(factory_spec: str) -> Callable[..., Any]:
     return obj
 
 
-def _serialize_generation_item(it: Any) -> dict[str, Any]:
-    return _json_safe(
-        {
-            "text": str(getattr(it, "text", "") or ""),
-            "parsed": getattr(it, "parsed", None),
-            "token_ids": list(getattr(it, "token_ids", []) or []),
-            "prompt_tokens": int(getattr(it, "prompt_tokens", 0) or 0),
-            "completion_tokens": int(getattr(it, "completion_tokens", 0) or 0),
-            "valid_json": bool(getattr(it, "valid_json", False)),
-            "valid_schema": bool(getattr(it, "valid_schema", True)),
-            "finish_reason": str(getattr(it, "finish_reason", "stop") or "stop"),
-            "reasoning": getattr(it, "reasoning", None),
-            "tool_calls": getattr(it, "tool_calls", None),
-            "ttft_ms": getattr(it, "ttft_ms", None),
-        }
-    )
-
-
 def deserialize_batch_result(raw_out: Mapping[str, Any]) -> SubprocessGenerationBatchResult:
-    """Reconstruct a `SubprocessGenerationBatchResult` from a `fast-worker` batch chunk output JSON."""
-    items: list[SubprocessGenerationItem] = []
-    for row in raw_out.get("items") or []:
-        if not isinstance(row, Mapping):
-            continue
-        items.append(
-            SubprocessGenerationItem(
-                text=str(row.get("text") or ""),
-                parsed=row.get("parsed"),
-                token_ids=list(row.get("token_ids") or []),
-                prompt_tokens=int(row.get("prompt_tokens", 0) or 0),
-                completion_tokens=int(row.get("completion_tokens", 0) or 0),
-                valid_json=bool(row.get("valid_json", False)),
-                valid_schema=bool(row.get("valid_schema", True)),
-                finish_reason=str(row.get("finish_reason") or "stop"),
-                reasoning=row.get("reasoning"),
-                tool_calls=row.get("tool_calls"),
-                ttft_ms=row.get("ttft_ms"),
-            )
-        )
-    stats = dict(raw_out.get("stats") or {})
-    return SubprocessGenerationBatchResult(items=items, stats=stats)
+    """Use the same generation fields for worker jobs and live IPC."""
+    return _deserialize_batch_result(raw_out)
 
 
 def execute_batch_chunk_file(input_path: Path, output_path: Path) -> int:

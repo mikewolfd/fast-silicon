@@ -139,6 +139,29 @@ curl --fail-with-body http://127.0.0.1:8080/v1/embeddings \
 
 The parent daemon stays pure-Python/zero-MLX (`~45 MiB` idle): each model lazy-loads inside a killable `SubprocessIdleEngineManager` worker coordinated by an LRU UMA budget (`--max-loaded-gb`, `--idle-unload-sec`), automatically integrates with `fast-worker` (`POST /v1/lifecycle/evict` + strict-bench respawn guard + `--batch-executor auto|fast-worker|local`), and enforces loopback-safe CORS/Origin checks by default (`--cors-origin` to allow additional origins).
 
+### Code completion and prefix caching
+
+With Qwen3.5 weights staged, send the text before the cursor as `prompt` and the text after it as `suffix`. The model generates the insertion. Both `/v1/completions` and `/api/generate` use Qwen’s native fill-in-the-middle tokens. Models without this capability reject `suffix`. For a continuation without a suffix, set `use_chat_template: false` on text completions or `raw: true` on Ollama.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3","prompt":"def combine(a, b):\n    return (","suffix":")\n\nassert combine(2, 3) == 5\n","max_tokens":10,"temperature":0}'
+```
+
+Single-prompt raw Qwen completions cache full 256-token chunks starting with the first request. The next edit can reuse unchanged leading chunks. Each request still generates a fresh answer. Text completion streams deliver a buffered result. For token-by-token output, use chat.
+
+| Generation API | Reused input tokens |
+| --- | --- |
+| OpenAI chat and text completions | `usage.prompt_tokens_details.cached_tokens` (set `stream_options.include_usage` for streams) |
+| Responses | `usage.input_tokens_details.cached_tokens` |
+| Anthropic Messages | `usage.cache_read_input_tokens` |
+| Ollama chat and generate | `prompt_eval_cached_count` in the final object |
+
+Use `GET /v1/cache` to check each loaded chat model’s prefix memory, budget, hits, misses, hit rate and evictions. Counters cover the current worker generation. Inspecting an unloaded model returns its state without starting it. Send `{"model":"qwen3"}` to `POST /v1/cache/evict` to clear memory while keeping weights loaded. A busy or unloaded worker returns HTTP 409.
+
+Start the server with `--prefix-disk-dir "$HOME/.cache/full-silicon/prefix" --prefix-disk-budget-mb 1024` to keep eligible repeated prefixes across worker eviction and restarts. The disk budget applies per model. Keep this directory private because cached state derives from prompts. Include `"clear_disk":true` in the eviction request to clear both tiers.
+
 ## Multi-machine job queue (`fast-worker`)
 
 [`fast-worker`](packages/fast-worker/README.md) coordinates GPU, ANE, CPU, and memory-heavy build jobs across 1-to-N Apple Silicon Macs and Linux hosts using pure Python 3.12+ stdlib (`< 10 ms` bare import, zero MLX/numpy deps, SQLite WAL):

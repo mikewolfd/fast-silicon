@@ -26,6 +26,7 @@ import time
 from typing import Any, Callable, Literal
 import uuid
 
+from fast_shared.cache_usage import WRITE_FIELDS, cache_count
 from fast_shared.embeddings import accepts_kwarg
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
@@ -1135,15 +1136,6 @@ def _extract_cache_and_perf_metrics(item: Any, stats: Mapping[str, Any] | None) 
     """Extract cache read/write token counts and prefill throughput from engine item/stats."""
     st = stats or {}
 
-    def _first_int(*vals: Any) -> int:
-        for v in vals:
-            if v is not None and not isinstance(v, bool):
-                try:
-                    return max(0, int(v))
-                except (TypeError, ValueError):
-                    continue
-        return 0
-
     def _first_float(*vals: Any) -> float | None:
         for v in vals:
             if v is not None and not isinstance(v, bool):
@@ -1155,22 +1147,12 @@ def _extract_cache_and_perf_metrics(item: Any, stats: Mapping[str, Any] | None) 
                     continue
         return None
 
-    cache_read = _first_int(
-        getattr(item, "cache_read_input_tokens", None),
-        getattr(item, "cached_tokens", None),
-        getattr(item, "prefix_reused_tokens", None),
-        st.get("cache_read_input_tokens"),
-        st.get("cached_tokens"),
-        st.get("prefix_reused_tokens"),
-        st.get("reused_tokens"),
-    )
-    cache_create = _first_int(
-        getattr(item, "cache_creation_input_tokens", None),
-        getattr(item, "prefix_written_tokens", None),
-        st.get("cache_creation_input_tokens"),
-        st.get("prefix_written_tokens"),
-        st.get("cache_creation_tokens"),
-    )
+    cache_read = cache_count(item)
+    if cache_read is None:
+        cache_read = cache_count(st) or 0
+    cache_create = cache_count(item, WRITE_FIELDS)
+    if cache_create is None:
+        cache_create = cache_count(st, WRITE_FIELDS) or 0
     prefill_tok_s = _first_float(
         getattr(item, "prefill_tok_s", None),
         getattr(item, "prompt_tps", None),
@@ -1307,8 +1289,8 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
-    cache_read: int | None = None
-    cache_create: int | None = None
+    cache_read = cache_count(raw_chunk)
+    cache_create = cache_count(raw_chunk, WRITE_FIELDS)
     prefill_tok_s: float | None = None
     prefill_ms: float | None = None
 
@@ -1340,14 +1322,6 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
             completion_tokens = int(raw_chunk["completion_tokens"])
         if raw_chunk.get("finish_reason") is not None:
             finish_reason = str(raw_chunk["finish_reason"])
-        for k_cr in ("cache_read_input_tokens", "cached_tokens", "prefix_reused_tokens", "reused_tokens"):
-            if raw_chunk.get(k_cr) is not None:
-                cache_read = int(raw_chunk[k_cr])
-                break
-        for k_cc in ("cache_creation_input_tokens", "prefix_written_tokens", "cache_creation_tokens"):
-            if raw_chunk.get(k_cc) is not None:
-                cache_create = int(raw_chunk[k_cc])
-                break
         for k_pt in ("prefill_tok_s", "prompt_tps"):
             if raw_chunk.get(k_pt) is not None:
                 prefill_tok_s = float(raw_chunk[k_pt])
@@ -1372,16 +1346,6 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
             completion_tokens = int(raw_chunk.completion_tokens)
         if getattr(raw_chunk, "finish_reason", None) is not None:
             finish_reason = str(raw_chunk.finish_reason)
-        for attr_cr in ("cache_read_input_tokens", "cached_tokens", "prefix_reused_tokens"):
-            v = getattr(raw_chunk, attr_cr, None)
-            if v is not None:
-                cache_read = int(v)
-                break
-        for attr_cc in ("cache_creation_input_tokens", "prefix_written_tokens"):
-            v = getattr(raw_chunk, attr_cc, None)
-            if v is not None:
-                cache_create = int(v)
-                break
         for attr_pt in ("prefill_tok_s", "prompt_tps"):
             v = getattr(raw_chunk, attr_pt, None)
             if v is not None:
@@ -1562,17 +1526,8 @@ def iter_anthropic_sse_events(
     explicit_comp_tokens: int | None = None
     streamed_chunks = 0
     finish_reason = "stop"
-    cache_read = int(
-        st.get("cache_read_input_tokens")
-        or st.get("cached_tokens")
-        or st.get("prefix_reused_tokens")
-        or 0
-    )
-    cache_create = int(
-        st.get("cache_creation_input_tokens")
-        or st.get("prefix_written_tokens")
-        or 0
-    )
+    cache_read = cache_count(st) or 0
+    cache_create = cache_count(st, WRITE_FIELDS) or 0
     prefill_tok_s: float | None = (
         float(st["prefill_tok_s"]) if st.get("prefill_tok_s") is not None else None
     )
@@ -1686,9 +1641,9 @@ def iter_anthropic_sse_events(
             if fields["finish_reason"] is not None:
                 finish_reason = str(fields["finish_reason"])
             if fields["cache_read"] is not None:
-                cache_read = int(fields["cache_read"])
+                cache_read = max(cache_read, int(fields["cache_read"]))
             if fields["cache_create"] is not None:
-                cache_create = int(fields["cache_create"])
+                cache_create = max(cache_create, int(fields["cache_create"]))
             if fields["prefill_tok_s"] is not None:
                 prefill_tok_s = float(fields["prefill_tok_s"])
             if fields["prefill_ms"] is not None:
@@ -1883,6 +1838,11 @@ def iter_anthropic_sse_events(
         },
         "usage": {"output_tokens": int(eff_out_tokens)},
     }
+    # Some engines only report reuse on their final frame.
+    for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        if final_telemetry[field] != initial_telemetry[field]:
+            msg_delta["usage"][field] = int(final_telemetry[field])
+            msg_delta["usage"]["input_tokens"] = int(final_telemetry["uncached_input_tokens"])
     if include_telemetry_field:
         msg_delta["fast_silicon"] = final_telemetry
     yield ("message_delta", msg_delta)
