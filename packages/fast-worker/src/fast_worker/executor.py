@@ -37,7 +37,7 @@ import threading
 import time
 from typing import Any, BinaryIO, Callable, Mapping
 
-from fast_worker.legacy_lock import LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
+from fast_worker.legacy_lock import GPU_PROOF_ENV, LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
 from fast_worker.models import VALID_PYTHON_MODES, VALID_SYNC_MODES, sanitize_log_line
 from fast_worker.placement import (
     PlacementBackend,
@@ -1510,6 +1510,10 @@ class JobExecutor:
                 clear_m4_lock_env_key=(M4_LOCK_HELD_ENV if lock_guard is not None else None),
             )
 
+            child_env.pop(GPU_PROOF_ENV, None)
+            if lock_guard is not None:
+                lock_guard.prepare_child_proof(child_env, spec.job_id)
+
             full_cmd = [*plan.argv_prefix, *resolved_cmd]
             preexec_fn = _make_preexec_fn(plan)
 
@@ -1540,6 +1544,8 @@ class JobExecutor:
                 preexec_fn=preexec_fn,
                 close_fds=True,
             )
+            if lock_guard is not None:
+                lock_guard.bind_child_proof(child_env, proc.pid)
             log_writer.start(proc.stdout)
             log_started = True
 

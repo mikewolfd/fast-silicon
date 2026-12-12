@@ -139,6 +139,24 @@ curl --fail-with-body http://127.0.0.1:8080/v1/embeddings \
 
 The parent daemon stays pure-Python/zero-MLX (`~45 MiB` idle): each model lazy-loads inside a killable `SubprocessIdleEngineManager` worker coordinated by an LRU UMA budget (`--max-loaded-gb`, `--idle-unload-sec`), automatically integrates with `fast-worker` (`POST /v1/lifecycle/evict` + strict-bench respawn guard + `--batch-executor auto|fast-worker|local`), and enforces loopback-safe CORS/Origin checks by default (`--cors-origin` to allow additional origins).
 
+### Resume batches after a restart
+
+Set `--batch-storage-dir` to a private local directory and restart the gateway with the same directory, models and coordinator. One gateway can own a directory at a time. For example, with Gemma 4 staged and a local worker running, use this command.
+
+```bash
+.venv/bin/full-silicon serve --models gemma4 --batch-executor fast-worker --batch-storage-dir "$HOME/.local/state/full-silicon/batches"
+```
+
+The gateway saves inputs, completed rows and worker job IDs before publishing results. Poll the original batch ID after restart. It reconnects to submitted jobs, preserves output order and honors cancellation on both batch APIs. A shutdown leaves durable work resumable. If a submission might have succeeded but its identity or process exit cannot be verified, the gateway holds the batch for reconciliation. Check `fast-worker status --why --all` and the gateway log. Keep the journal and worker artifacts intact. Local execution can repeat an interrupted, uncommitted chunk. Omitting the directory keeps the original temporary storage behavior.
+
+Treat this directory as sensitive. It contains prompts and results. Active inputs stay pinned. Terminal batch records and generated files become eligible for cleanup after 24 hours when new work is admitted. Delete public uploads with the Files API after use. Stored batch Responses follow the response store's expiry and deletion rules. Single-request conversation history outside a batch remains in memory.
+
+Use matching gateway and worker builds for portable jobs and offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.
+
+### Check scheduled batches
+
+On Apple Silicon with Gemma 4 staged and a local authenticated worker running, run `make test-gateway-worker` directly from the repository root. It starts the installed CLI, kills it during real jobs, restarts it twice, and verifies worker IDs, results and both cancellation routes. The gateway submits its own GPU jobs. Keep this target outside an existing GPU reservation. The separate `make test-hw` suite covers local execution and the offline guard under a worker reservation.
+
 ### Code completion and prefix caching
 
 With Qwen3.5 weights staged, send the text before the cursor as `prompt` and the text after it as `suffix`. The model generates the insertion. Both `/v1/completions` and `/api/generate` use Qwen’s native fill-in-the-middle tokens. Models without this capability reject `suffix`. For a continuation without a suffix, set `use_chat_template: false` on text completions or `raw: true` on Ollama.
