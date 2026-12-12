@@ -385,3 +385,26 @@ def test_release_before_launch_permits_one_execution(case, legacy):
     assert c.run()["items"][0]["text"] == "ok"
     assert c.run()["items"][0]["text"] == "ok"
     assert c.log.read_text() == "load\n"
+
+
+def test_no_upload_to_implicit_remote_coordinator(case):
+    c = case
+    c.executor._client_override = None
+    c.executor.resolve_client = Mock(return_value=(c.client, True))
+    with pytest.raises(RuntimeError, match="unapproved"):
+        c.run()
+    c.client.upload_bundle.assert_not_called()
+    c.client.submit_job_result.assert_not_called()
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_changed_execution_policy_cancels_or_discards_identifiable_job(case, complete):
+    c = case
+    job_id = _interrupt(c)["job_id"]
+    c.http.tune_job(job_id, {"timeout_sec": 123})
+    if complete:
+        _finish(c, _claim(c))
+    with pytest.raises(RuntimeError, match="worker_policy_changed"):
+        c.run()
+    assert c.http.get_job(job_id).state == ("succeeded" if complete else "cancelled")
+    assert c.recovery.load()["phase"] == "terminal"

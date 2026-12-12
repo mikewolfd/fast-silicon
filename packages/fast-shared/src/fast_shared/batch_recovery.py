@@ -9,7 +9,7 @@ import threading
 import time
 
 from .batch_journal import BatchJournal, BatchRecord, JournalError, RowResult
-from .batch_worker import RecoveryPending, WorkerRecovery, cancel_recovered, cleanup_worker
+from .batch_worker import RecoveryPending, WorkerRecovery, cancel_recovered, cleanup_worker, destination_digest
 from .responses_api import ResponseStore
 
 PRIVATE_INPUT = "messages_input"
@@ -34,10 +34,11 @@ def execution_identity(manager, items, *, embeddings=False):
     spec = [list(models.items()), manager.chat_batch_chunk_size, manager.embed_batch_texts,
             getattr(manager.fast_worker_executor, "mode", "local")]
     from .worker_bridge import FastWorkerBatchExecutor
+    identity = {"schema": 1}
     if isinstance(manager.fast_worker_executor, FastWorkerBatchExecutor):
-        spec.append(manager.fast_worker_executor.destination())
+        identity["destination_sha256"] = destination_digest(manager.fast_worker_executor)
     raw = json.dumps(spec, sort_keys=True, default=str).encode()
-    return {"schema": 1, "config_sha256": hashlib.sha256(raw).hexdigest()}
+    return {**identity, "config_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def snapshot_previous(items, store):
@@ -101,7 +102,8 @@ class Progress:
         self.staged: dict[int, RowResult] = {}
         self.saved = journal.dispatches(record.batch_id, active_only=True)
         self.state = self.saved[0][1] if self.saved else None
-        self.recovery = WorkerRecovery(lambda: self.state, self.save, shutdown, record.expires_at)
+        self.recovery = WorkerRecovery(lambda: self.state, self.save, shutdown, record.expires_at,
+                                       record.identity.get("destination_sha256"))
 
     def save(self, state: dict) -> None:
         members = self.saved[0][0] if self.saved else self.members

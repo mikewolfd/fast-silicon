@@ -34,6 +34,7 @@ class WorkerRecovery:
     save: Callable[[dict], None]
     shutdown: threading.Event
     deadline: int
+    destination_sha256: str | None = None
 
     def checkpoint(self, state: dict, **updates: Any) -> None:
         updated = {**state, **updates}
@@ -106,12 +107,22 @@ def _identity(state: dict) -> dict:
     return {k: state[k] for k in ("tag", "deadline", "payload_sha256")}
 
 
-def _execution_digest(spec: Any) -> str:
+def destination_digest(executor: FastWorkerBatchExecutor) -> str:
+    return _digest(executor.destination())
+
+
+def _execution_digest(spec: Any, *, identity_only: bool = False) -> str:
     # These queue-order fields may change after submission. Keep placement,
     # command, environment, inputs, resource limits and retry policy pinned.
     fields = spec.to_dict()
-    for key in ("priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps"):
+    for key in ("priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps", "queue"):
         fields.pop(key, None)
+    if identity_only:
+        # An operator can change policy on a queued job. We still need to
+        # recognize the original job to cancel it, even after a lost reply.
+        for key in ("require", "prefer", "core_tier", "quiesce", "workload_class",
+                    "timeout_sec", "rerun_on_contention"):
+            fields.pop(key, None)
     return _digest(fields)
 
 
@@ -121,6 +132,9 @@ def _prepare(
     payload: dict, work_dir: Path, cancel: threading.Event,
 ) -> Any:
     require = dict(target.require or {})
+    if remote and (executor.destination() != (client.base_url.rstrip("/"), True)
+                   or (recovery.destination_sha256 and destination_digest(executor) != recovery.destination_sha256)):
+        raise RuntimeError("unapproved remote batch worker placement")
     if not remote and not executor._pin_local_node(client, require):
         raise RuntimeError("cannot confirm local batch worker placement")
     if not state:
@@ -155,6 +169,7 @@ def _prepare(
     if cancel.is_set() or time.time() >= recovery.deadline:
         raise RuntimeError("batch cancelled or expired before submission")
     recovery.checkpoint(state, phase="submitting", spec_sha256=_execution_digest(spec),
+                        identity_sha256=_execution_digest(spec, identity_only=True),
                         timeout_at=time.time() + executor.job_timeout_sec, bundle_id=bundle_id)
     return spec
 
@@ -163,7 +178,7 @@ def _verify(state: dict, job: Any) -> None:
     if (not job.job_id or state["job_id"] not in (None, job.job_id)
             or job.fencing_token < state["lease_token"]
             or (job.fencing_token == state["lease_token"] and job.node_id != state["node_id"])
-            or _execution_digest(job.spec) != state["spec_sha256"]):
+            or _execution_digest(job.spec, identity_only=True) != state["identity_sha256"]):
         raise RecoveryPending("worker job identity mismatch")
 
 
@@ -221,6 +236,8 @@ def _poll(
         if recovery.shutdown.is_set():
             raise RecoveryPending("gateway shutting down")
         reason = state.get("cancel_reason")
+        if not reason and _execution_digest(job.spec) != state["spec_sha256"]:
+            reason = "worker_policy_changed"
         now = time.time()
         # Downtime after completion does not count against the worker timeout.
         finished = job.finished_at if job.state in TERMINAL_JOB_STATES else None
