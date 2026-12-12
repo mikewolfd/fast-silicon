@@ -32,3 +32,19 @@ Full-vocabulary logits matched bit-for-bit over 16 fixed decode steps at each ba
 ## Acceptance Criteria
 
 Demonstrate faster batched packed decode on the M5, preserve packed logits, generated tokens and task scores, and verify zero register spill.
+
+## M4 Pro packed prefill
+
+The M4 Pro kernel applies each dense expert weight to up to four prompt tokens while preserving the previous packed model’s accumulation order. On one 607-token prompt, dense expert multiplication fell from 2.220 s to 0.928 s. Unpacking took 0.595 s before and 0.548 s after.
+
+| Time to first token | Previous packed | Optimized packed |
+| --- | ---: | ---: |
+| Paired control, same prompts, before/after/after/before | 3.120 s | 1.822 s |
+| Median of 30 Pie-format requests, 607.6 input tokens on average | 3.052 s | 1.908 s |
+| Median of 30 requests with exactly 512 input tokens | 2.612 s | 1.700 s |
+
+The paired control saved 1.298 s per request, closing 53.7% of the gap to the earlier 0.700 s native measurement. The same-session native median was 0.908 s across six measured requests. Each arm used the same M4 Pro, greedy sampling, 256 output tokens, an empty prefix cache and disabled speculation. Background GPU activity required soft benchmark admission. The run measured 0 MiB of additional swap.
+
+All 70 completions (60 timed and 10 warmups) matched their previous packed token hashes. All 17 complete first-token score vectors matched byte for byte, including window boundaries, math questions and extraction documents. All 34 individual outcome scores matched. Valid counts held at 16/18 for instruction following, knowledge and math and 16/16 for extraction and tool calling.
+
+[Timings, output hashes and individual task scores](../docs/benchmarks/gpt_oss_20b_m4pro_exact_prefill.json). Worker benchmark and parity receipt `job-e9fe1c13b3eb`. The optimization applies to uniform L12 20B prefill on the M4 Pro.
