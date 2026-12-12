@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import gc
 import os
 from pathlib import Path
@@ -12,6 +11,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+
+from fast_shared.bench import gpu_validation_lock
 
 from fast_qwen3 import (
     FastQwen3Engine,
@@ -31,7 +32,6 @@ from fast_qwen3.gdn_kernels import (
 )
 from test_fast_qwen3_gdn_state_cpu import make_gdn_trace, rel_err, rollout_gdn
 
-LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
 
 
 def _find_cached_qwen35_checkpoints() -> list[tuple[str, Path]]:
@@ -57,9 +57,7 @@ def test_real_qwen35_strict_json_fusion_ulp_and_speculative() -> None:
 
     preset, snap = ckpts[0] if ckpts else ("4b", resolve_paths().resolve_model_dir("4b", local_files_only=False))
     mx.set_cache_limit(512 << 20)
-    LOCK_PATH.touch(exist_ok=True)
-    with open(LOCK_PATH, "r+", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+    with gpu_validation_lock(label="qwen3 hardware tests"):
         tok = FastQwen3Tokenizer(snap)
 
         # 1. Verify 0.0-ULP fusion parity between SpecBucketedLinearGroup and unfused projections
@@ -144,9 +142,7 @@ def test_apple10_mpp_prefill_parity_on_real_checkpoint() -> None:
         pytest.skip("No cached Qwen3.5 checkpoint found locally")
 
     preset, snap = ckpts[0]
-    LOCK_PATH.touch(exist_ok=True)
-    with open(LOCK_PATH, "r+", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+    with gpu_validation_lock(label="qwen3 hardware tests"):
         tok = FastQwen3Tokenizer(snap)
         ids = tok.encode_chat(
             "Summarize the quarterly municipal water infrastructure report and safety audit. " * 24,
@@ -239,9 +235,7 @@ def test_generate_batch_multimodal_parity_on_real_checkpoint() -> None:
         "required": ["code"],
         "additionalProperties": False,
     }
-    LOCK_PATH.touch(exist_ok=True)
-    with open(LOCK_PATH, "r+", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+    with gpu_validation_lock(label="qwen3 hardware tests"):
         with FastQwen3Engine(model_dir=snap, warmup=False) as eng:
             ref = [
                 eng.generate(p, images=im, json_schema=sch, max_tokens=24, temperature=0.0, speculative=False)
