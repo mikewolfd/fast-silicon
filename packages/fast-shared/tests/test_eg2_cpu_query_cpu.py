@@ -1218,7 +1218,7 @@ def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytes
         h_sp_8x16 = rng.standard_normal((8, 16, 512), dtype=np.float32)
         _ = enc24.encode_hidden(h_sp_4x63, n_threads=4)
         _ = enc24.encode_hidden(h_sp_8x16, n_threads=8)
-        assert enc24.peak_workspace_bytes <= cap_bytes
+        assert 0 < enc24.workspace_bytes <= enc24.peak_workspace_bytes <= cap_bytes
 
         # Concurrent pure-auto AccFull requests competing near 256 MiB while SeqPar workspaces sit in free_ws
         acc_jobs: list[tuple[str, np.ndarray, int]] = [
@@ -1251,7 +1251,8 @@ def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytes
         assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
             f"Pure-auto SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
         )
-        assert 0 < enc24.workspace_bytes <= cap_bytes
+        # An S=1152 request can finish last and release the last cached workspace.
+        assert enc24.workspace_bytes <= enc24.peak_workspace_bytes
 
     # (a3) Explicit large-cap SeqPar (S=255/511, AMX=off) -> auto AccFull recycling near 256 MiB boundary
     with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=914) as enc24:
@@ -1260,7 +1261,7 @@ def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytes
         monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
         _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
         _ = enc24.encode_hidden(h_sp_1x511, n_threads=1)
-        assert enc24.peak_workspace_bytes <= cap_bytes
+        assert 0 < enc24.workspace_bytes <= enc24.peak_workspace_bytes <= cap_bytes
 
         monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
         acc_jobs_a3: list[tuple[str, np.ndarray, int]] = [
@@ -1295,7 +1296,8 @@ def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytes
         assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
             f"Large-SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
         )
-        assert 0 < enc24.workspace_bytes <= cap_bytes
+        # An S=1152 request can finish last and release the last cached workspace.
+        assert enc24.workspace_bytes <= enc24.peak_workspace_bytes
 
     # (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500])
     monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
