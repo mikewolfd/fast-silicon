@@ -801,15 +801,18 @@ def test_qsa_gqa8_indexed_prefill_adversarial_sentinels_dense_and_fallback_metal
     not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
     reason="Requires Apple Silicon Metal GPU",
 )
-@pytest.mark.parametrize("kv_mode", ["bf16", "q8", "q4_quarot"])
+@pytest.mark.parametrize(("kv_mode", "bf16_window"), [
+    ("bf16", None), ("q8", None), ("q4_quarot", False), ("q4_quarot", None),
+])
 @pytest.mark.parametrize(("seq_len", "t_q"), [(2052, 2), (2055, 5), (4096, 4)])
 def test_qsa_exact_mtp_verify_routes_to_single_indexed_prefill_with_parity_metal(
     monkeypatch: pytest.MonkeyPatch,
     kv_mode: str,
+    bf16_window: bool | None,
     seq_len: int,
     t_q: int,
 ) -> None:
-    """Verify `fs-zswe`: sparse `exact=True` `T=2..5` MTP verify runs 1 `select` + 1 `indexed_prefill` matching serial oracle."""
+    """Check fused and mixed-window verification against exact token-by-token output."""
     import fast_qwen4.qsa as qsa_mod  # noqa: PLC0415
 
     layer = _make_qsa_layer()
@@ -822,8 +825,8 @@ def test_qsa_exact_mtp_verify_routes_to_single_indexed_prefill_with_parity_metal
     v_pre = mx.array(rng.standard_normal((1, seq_len, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
     ik_pre = mx.array(rng.standard_normal((1, seq_len, 128)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
 
-    c_batched = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64)
-    c_seq = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64)
+    c_batched = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64, bf16_window=bf16_window)
+    c_seq = QSAKVCache(cap, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=kv_mode, group_size=64, bf16_window=bf16_window)
     c_batched.append(k_pre, v_pre, ik_pre, indexer=layer.indexer)
     c_seq.append(k_pre, v_pre, ik_pre, indexer=layer.indexer)
     mx.eval(c_batched.k_buf, c_batched.v_buf, c_seq.k_buf, c_seq.v_buf)  # guard: allow-eval
@@ -838,7 +841,6 @@ def test_qsa_exact_mtp_verify_routes_to_single_indexed_prefill_with_parity_metal
     ]
     out_ref = mx.concatenate(seq_outs, axis=1)
 
-    # Batched exact=True verify must dispatch ONCE to indexed_prefill and ONCE to indexer.select
     ip_calls: list[tuple[int | None, bool, tuple[int, ...]]] = []
     orig_ip = qsa_mod.indexed_prefill
 
@@ -852,8 +854,15 @@ def test_qsa_exact_mtp_verify_routes_to_single_indexed_prefill_with_parity_metal
     mx.eval(out_ref, out_cand)  # guard: allow-eval
 
     expected_bits = None if kv_mode == "bf16" else (4 if kv_mode == "q4_quarot" else 8)
-    assert ip_calls == [(expected_bits, kv_mode == "q4_quarot", (1, 16, t_q, 256))]
-    assert int(layer.indexer.sparse_select_calls) == 1
+    if kv_mode == "q4_quarot" and bf16_window is None:
+        # The default cache retains BF16 sink and recent tokens. Its mixed banks
+        # require one selection per token to include those higher precision rows.
+        assert c_batched.has_bf16_window
+        assert ip_calls == []
+        assert int(layer.indexer.sparse_select_calls) == t_q
+    else:
+        assert ip_calls == [(expected_bits, kv_mode == "q4_quarot", (1, 16, t_q, 256))]
+        assert int(layer.indexer.sparse_select_calls) == 1
     assert c_batched.offsets == c_seq.offsets
     assert not bool(mx.any(mx.isnan(out_cand)).item())
     diff = float(mx.max(mx.abs(out_ref.astype(mx.float32) - out_cand.astype(mx.float32))).item())  # guard: allow-fp32
@@ -888,7 +897,7 @@ def test_qsa_exact_mtp_verify_32b_mrope_multislot_and_fallbacks_metal(
     # 1. 32B indexer (`rb2_112_32b`) + multi-slot `slot_ids=(1,), left_pad=0` hits batched Part A
     c32 = BatchQSAKVCache(
         2, 2120, n_kv_heads=2, head_dim=256, index_head_dim=128,
-        kv_mode="q4_quarot", group_size=64, indexer_mode="rb2_112_32b",
+        kv_mode="q4_quarot", group_size=64, bf16_window=False, indexer_mode="rb2_112_32b",
     )
     k_pre = mx.array(rng.standard_normal((1, 2060, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
     v_pre = mx.array(rng.standard_normal((1, 2060, 2, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
@@ -913,7 +922,7 @@ def test_qsa_exact_mtp_verify_32b_mrope_multislot_and_fallbacks_metal(
     assert ip_calls == 1 and not bool(mx.any(mx.isnan(y_mr)).item())
 
     # 3. Crossing L=2048 boundary (`comp_0 == 512 <= block_topk`, `comp_end == 513`) falls back cleanly (0 ip_calls)
-    c_cross = QSAKVCache(2120, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode="q4_quarot", group_size=64)
+    c_cross = QSAKVCache(2120, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode="q4_quarot", group_size=64, bf16_window=False)
     c_cross.append(k_pre[:, :2049], v_pre[:, :2049], ik_pre[:, :2049], indexer=layer.indexer)
     x5 = mx.array(rng.standard_normal((1, 5, 2048)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
     ip_calls = 0
