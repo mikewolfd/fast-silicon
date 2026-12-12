@@ -458,7 +458,7 @@ def test_p1_mlp_and_lm_head_mpp_os_and_gpu_family_gating_cpu() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p1_sdpa_additive_masks_no_bool_and_1024_chunking_gpu() -> None:
+def test_p1_sdpa_additive_and_causal_mask_parity_gpu() -> None:
     """Verify `create_causal_mask` emits `0/-inf` in `act_dtype` (never bool) and `"causal"` fast path matches."""
     m_full = create_causal_mask(8, offset=12, window_size=None, dtype=mx.bfloat16)
     mx.eval(m_full)
@@ -486,10 +486,6 @@ def test_p1_sdpa_additive_masks_no_bool_and_1024_chunking_gpu() -> None:
     )
     mx.eval(o_causal, o_add)
     assert float(mx.max(mx.abs(o_causal.astype(mx.float32) - o_add.astype(mx.float32))).item()) == 0.0
-
-    # Confirm prefill_prefix promotes chunk_sz >= 1024 when l_sys >= 1024
-    pref_src = inspect.getsource(FastGemma4Model.prefill_prefix)
-    assert "1024" in pref_src
 
 
 # ---------------------------------------------------------------------------

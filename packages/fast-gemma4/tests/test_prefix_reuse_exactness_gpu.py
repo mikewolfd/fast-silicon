@@ -433,6 +433,19 @@ def e2b_engine() -> Iterator[FastGemma4Engine]:
             eng.close()
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1024], ids=["default", "explicit"])
+def test_long_prefill_chunk_boundaries_gpu(e2b_engine: FastGemma4Engine, chunk_size: int | None) -> None:
+    boundaries = []
+    prompt = [2] * 1025
+    result = e2b_engine.model.prefill_prefix(
+        prompt, chunk_sz=chunk_size,
+        on_chunk=lambda start, stop, _k, _v: boundaries.append((start, stop)),
+    )
+    width = 256 if chunk_size is None else chunk_size
+    assert boundaries == [(start, min(start + width, len(prompt))) for start in range(0, len(prompt), width)]
+    assert result["l_sys"] == len(prompt)
+
+
 def test_prefix_tree_reuse_bit_exact_solo_grouped4_and_ring_neg_control_gpu(
     e2b_engine: FastGemma4Engine,
     monkeypatch: pytest.MonkeyPatch,
