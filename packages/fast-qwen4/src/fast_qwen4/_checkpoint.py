@@ -937,7 +937,7 @@ def load_qwen4_model(
     vocab_remapper=None,
     active_vocab_size=None,
     cold_head=True,
-    fp32_router=True,
+    fp32_router=False,
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
     cold_expert_use_mmap=True,
@@ -1303,7 +1303,7 @@ class _MtpLoadProxy:
 
 
 def load_qwen4_mtp(
-    model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = True
+    model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = False
 ) -> Qwen4MTPModule:
     """Lazily load and validate only `mtp.*` tensors from `model_dir`, publishing after completion."""
     if model.mtp is not None:

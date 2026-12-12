@@ -4198,7 +4198,7 @@ def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu(
         host_mem_gb=48.0,
         engine_cls=_LegacyQwen4Engine,
     )
-    assert "fp32_router" not in kw_b1  # preserves engine default (fp32_router=True)!
+    assert "fp32_router" not in kw_b1  # preserves the engine routing default
     assert "kv_mode" not in kw_b1
     assert kw_b1["load_mtp"] == "auto"
     assert kw_b1["gdn_state_mode"] == "fp32" and eff_gdn_b1 == "fp32"

@@ -2333,7 +2333,7 @@ class _SharedExpert(nn.Module):
 
 
 class Qwen4SparseMoeBlock(nn.Module):
-    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = False):
         super().__init__()
         h = config.hidden_size
         self.gate = nn.Linear(h, config.num_experts, bias=False)
@@ -2680,7 +2680,7 @@ class Qwen4DecoderLayer(nn.Module):
         *,
         layer_type=None,
         enable_ple=True,
-        fp32_router: bool = True,
+        fp32_router: bool = False,
     ):
         super().__init__()
         self.layer_type = layer_type or config.layer_types[layer_idx]
@@ -2713,6 +2713,7 @@ class Qwen4DecoderLayer(nn.Module):
                     1, config.indexer_budget // config.indexer_compress_ratio
                 ),
                 eps=config.rms_norm_eps,
+                reference_bf16=not fp32_router,
                 attention_bias=config.attention_bias,
                 partial_rotary_factor=rope.get(
                     "partial_rotary_factor", config.partial_rotary_factor
@@ -2981,7 +2982,7 @@ def _qsa_cache(
 class Qwen4MTPModule(nn.Module):
     """Predict from a new token embedding and the target's unmixed streams."""
 
-    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = False):
         super().__init__()
         h = config.hidden_size
         self.config = config
@@ -3617,7 +3618,7 @@ def restore_cache_prefix(
 
 
 class Qwen4LanguageModel(nn.Module):
-    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router: bool = True):
+    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router: bool = False):
         super().__init__()
         eff_fp32_router = bool(fp32_router)
         self.config = config

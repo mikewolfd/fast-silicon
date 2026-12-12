@@ -928,6 +928,12 @@ def test_prefix_second_sighting_and_raw_restore(
         mx.eval(out_cold)  # guard: allow-eval
 
         restore_cache = model.make_rolling_cache(264, b_slots=2, gdn_state_mode=gdn_mode)
+        payload = snap_match.snapshot
+        assert warm._matches_router_profile(payload)
+        untagged = {k: v for k, v in payload.items() if k != "router_profile"}
+        assert not warm._matches_router_profile(untagged)
+        other_mode = b"fp32" if payload["router_profile"] == b"bf16" else b"bf16"
+        assert not warm._matches_router_profile({**payload, "router_profile": other_mode})
         restored_streams = warm._restore_prefix_snapshot(
             restore_cache, 1, snap_match.chunks[0], snap_match.snapshot
         )

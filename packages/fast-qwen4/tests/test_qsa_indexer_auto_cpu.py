@@ -315,7 +315,7 @@ def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPat
     args_def = parser.parse_args(["generate", "hello"])
     assert args_def.kv_mode == "auto"
     assert args_def.indexer_mode == "auto"
-    assert args_def.fp32_router is True
+    assert args_def.fp32_router is False
     q4_cli._make_engine(args_def, profile="interactive")
     assert "kv_mode" not in seen_kwargs[-1]
     assert "indexer_mode" not in seen_kwargs[-1]
@@ -330,12 +330,12 @@ def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPat
     args_fp32_on = parser.parse_args(["generate", "--fp32-router", "hi"])
     assert args_fp32_on.fp32_router is True
     q4_cli._make_engine(args_fp32_on, profile="interactive")
-    assert "fp32_router" not in seen_kwargs[-1]
+    assert seen_kwargs[-1]["fp32_router"] is True
 
     args_fp32_off = parser.parse_args(["generate", "--no-fp32-router", "hi"])
     assert args_fp32_off.fp32_router is False
     q4_cli._make_engine(args_fp32_off, profile="interactive")
-    assert seen_kwargs[-1]["fp32_router"] is False
+    assert "fp32_router" not in seen_kwargs[-1]
 
     args_rb = parser.parse_args(["generate", "--indexer-mode", "rb2_112_32b", "--kv-mode", "q8", "hi"])
     q4_cli._make_engine(args_rb, profile="interactive")

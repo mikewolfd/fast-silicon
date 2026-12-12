@@ -2119,6 +2119,7 @@ class Qwen4SparseAttention(nn.Module):
         mrope_section=_SECTION,
         index_rotary_dims=None,
         gather_chunk_size=16,
+        reference_bf16=False,
     ):
         super().__init__()
         if (
@@ -2129,6 +2130,7 @@ class Qwen4SparseAttention(nn.Module):
         self.n_heads, self.n_kv_heads, self.head_dim = n_heads, n_kv_heads, head_dim
         self.scale = head_dim**-0.5
         self.gather_chunk_size = gather_chunk_size
+        self.reference_bf16 = reference_bf16
         self.q_proj = nn.Linear(
             hidden_size, n_heads * head_dim * 2, bias=attention_bias
         )
@@ -2939,8 +2941,14 @@ class Qwen4SparseAttention(nn.Module):
                     _zero_i32(),
                     key_len,
                 )
-            if (not is_quant) and can_use_qsa_zero_copy_block_gather(
-                q, cache.k_buf, cache.v_buf, selection.blocks, ratio=ratio
+            # In reference BF16 mode use the same masked SDPA reduction for
+            # prefill and decode wherever the bounded dense mask fits.
+            if (
+                not is_quant
+                and not (self.reference_bf16 and key_len <= _MASKED_SDPA_MAX_KEYS)
+                and can_use_qsa_zero_copy_block_gather(
+                    q, cache.k_buf, cache.v_buf, selection.blocks, ratio=ratio
+                )
             ):
                 # `fs-lwg0` Part B: direct 4D zero-copy QSA block gather beats
                 # `_masked_dense` 1.46x-2.38x across 2.5K-8K bf16 T=1 decode
@@ -3760,7 +3768,7 @@ class Qwen4SparseAttention(nn.Module):
                 and sub_q.dtype == kv_dtype == v_dtype
                 and sub_q.dtype in (mx.bfloat16, mx.float16)
             )
-            bf16_sparse_ip = _should_use_bf16_sparse_indexed_prefill(
+            bf16_sparse_ip = not (self.reference_bf16 and b == 1) and _should_use_bf16_sparse_indexed_prefill(
                 indexed_ok=indexed_ok,
                 is_quant_bank=is_quant_bank,
                 exact=exact,

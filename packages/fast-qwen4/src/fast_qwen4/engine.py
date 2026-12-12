@@ -1010,7 +1010,7 @@ class FastQwen4Engine:
                 load_qwen4_mtp(
                     self.model,
                     self._model_dir,
-                    fp32_router=bool(getattr(self.model, "_fp32_router", True)),
+                    fp32_router=bool(getattr(self.model, "_fp32_router", False)),
                 )
             except MTPWeightsMissingError:
                 self._mtp_unavailable = True

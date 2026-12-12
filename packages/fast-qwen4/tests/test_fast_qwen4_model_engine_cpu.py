@@ -208,7 +208,7 @@ def test_gdn_reference_and_storage(cfg, mode):
 def test_switch_glu_packing_and_router(cfg, bits):
     # Check the real expert count without real checkpoint dimensions.
     cfg = replace(cfg, num_experts=256, num_experts_per_tok=8)
-    assert Qwen4SparseMoeBlock(cfg).fp32_router is True
+    assert Qwen4SparseMoeBlock(cfg).fp32_router is False
     layer = Qwen4SparseMoeBlock(cfg, fp32_router=False)
     layer.apply(lambda w: w.astype(mx.bfloat16))
     weight = {

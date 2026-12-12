@@ -498,6 +498,7 @@ class FastQwen4RollingEngine:
         eff_tail_ff_max_b = _validate_nonneg_int(tail_ff_max_b, "tail_ff_max_b")
 
         self.engine = engine
+        self._router_profile = b"fp32" if getattr(engine.model, "_fp32_router", False) else b"bf16"
         self.b_slots = eff_b_slots
         self.capacity = eff_cap
         self.gdn_state_mode: Literal["fp32", "int8_blk32", "int8_ef4"] = norm_gdn  # type: ignore[assignment]
@@ -650,11 +651,16 @@ class FastQwen4RollingEngine:
         }
         streams_copy = _detach_copy(last_streams_row.reshape(1, -1))
         snap_payload = {
+            "router_profile": self._router_profile,
             "gdn": gdn_snaps,
             "ple": ple_snaps,
             "last_streams": streams_copy,
         }
         return qsa_snaps, snap_payload
+
+    def _matches_router_profile(self, snapshot: Any) -> bool:
+        # Older snapshots did not identify the router that produced their state.
+        return isinstance(snapshot, dict) and snapshot.get("router_profile") == self._router_profile
 
     def _restore_prefix_snapshot(
         self,
@@ -1091,7 +1097,7 @@ class FastQwen4RollingEngine:
                     not match.is_empty
                     and match.reused_tokens >= _PREFIX_CHUNK
                     and match.chunks
-                    and match.snapshot is not None
+                    and self._matches_router_profile(match.snapshot)
                 ):
                     reused_len = int(match.reused_tokens)
                     restored_streams = self._restore_prefix_snapshot(
@@ -1602,7 +1608,7 @@ class FastQwen4RollingEngine:
                     not pre_match.is_empty
                     and pre_match.reused_tokens >= _PREFIX_CHUNK
                     and pre_match.chunks
-                    and pre_match.snapshot is not None
+                    and self._matches_router_profile(pre_match.snapshot)
                 ):
                     cand_len = int(pre_match.reused_tokens)
                     cand_qsa = (

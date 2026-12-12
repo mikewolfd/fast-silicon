@@ -161,8 +161,8 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--fp32-router",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use exact FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips (default: enabled; pass --no-fp32-router to opt out)",
+        default=False,
+        help="Use FP32 expert routing and combination instead of the reference BF16 profile",
     )
     parser.add_argument(
         "--l5-dir",
@@ -406,8 +406,8 @@ def _engine_kwargs(
     indexer_mode = getattr(args, "indexer_mode", "auto")
     if indexer_mode != "auto":
         kwargs["indexer_mode"] = indexer_mode
-    if not bool(getattr(args, "fp32_router", True)):
-        kwargs["fp32_router"] = False
+    if getattr(args, "fp32_router", False):
+        kwargs["fp32_router"] = True
     if getattr(args, "proud_basis", None):
         kwargs["proud_basis"] = str(args.proud_basis)
     if getattr(args, "l5_dir", None):
