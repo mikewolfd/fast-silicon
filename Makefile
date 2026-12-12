@@ -3,6 +3,10 @@ VENV ?= .venv
 PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
+SHARED_NO_MLX_TESTS := packages/fast-shared/tests/test_reapo_suites_cpu.py \
+	packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
+	packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py
+
 .PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
 uv-sync:
@@ -378,7 +382,7 @@ test-cpu: hw-check
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
 	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
+	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS) tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \
@@ -405,7 +409,9 @@ test-cpu-pausable:
 	$(PYTHON) -m fast_worker.cli run --profile cpu --pausable --est-sec 900 --timeout-sec 2400 --label "test-cpu" -- $(MAKE) test-cpu
 
 test-hw: hw-check
-	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
+	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS)
+	$(PYTHON) -m pytest -v packages/fast-shared/tests $(addprefix --ignore=,$(SHARED_NO_MLX_TESTS))
+	@for pkg in fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done

@@ -1091,7 +1091,8 @@ def test_fast_worker_delegate_skips_when_lock_inherited_or_custom_lock_without_t
     assert called == [], f"Expected inherited lock to bypass delegation, but fw_main got {called}"
     assert marker_a.read_text(encoding="utf-8") == "INHERITED_OK"
 
-    # (b) Custom non-default --lock-path without FAST_WORKER_URL/FAST_WORKER_STATE_DIR falls back locally.
+    # (b) Simulate a caller with no inherited lock, including when pytest runs in a GPU job.
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_WORKER_URL", raising=False)
     monkeypatch.delenv("FAST_WORKER_STATE_DIR", raising=False)
