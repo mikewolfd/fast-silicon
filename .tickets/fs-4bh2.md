@@ -48,3 +48,5 @@ The paired control saved 1.298 s per request, closing 53.7% of the gap to the ea
 All 70 completions (60 timed and 10 warmups) matched their previous packed token hashes. All 17 complete first-token score vectors matched byte for byte, including window boundaries, math questions and extraction documents. All 34 individual outcome scores matched. Valid counts held at 16/18 for instruction following, knowledge and math and 16/16 for extraction and tool calling.
 
 [Timings, output hashes and individual task scores](../docs/benchmarks/gpt_oss_20b_m4pro_exact_prefill.json). Worker benchmark and parity receipt `job-e9fe1c13b3eb`. The optimization applies to uniform L12 20B prefill on the M4 Pro.
+
+The published implementation also passed a model-level check on the M4 Pro. A 607-token prompt dispatched the new kernel 104 times and reproduced all 200,019 output scores bit for bit with the optimization switched off and on. Both expert widths and the routing-window regression passed on this checkout (three tests). Worker receipt `job-7bd299ffe7cf`.
