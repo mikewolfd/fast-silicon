@@ -1129,4 +1129,48 @@ def clean_edges(fn, x, out_arr, chain_ops: int, idx: int, stream):
     ]
 
 
+def test_loop_source_segment_cache_avoids_quadratic_scan_and_preserves_utf8_rules() -> None:
+    """Guard against O(calls * file_bytes) ast.get_source_segment blowup on large files (e.g. cpu_kernels.py)."""
+    import time
+
+    # 1. Multi-line iterator and non-ASCII prefix still trigger layer/decode/sync loop rules accurately.
+    utf8_src = """
+import mlx.core as mx
+
+def decode_fn(layers, max_tokens, x):
+    a = mx.zeros((4,), dtype=mx.float16)
+    # café — non-ASCII prefix on loop line verifies UTF-8 byte-offset slicing
+    for layer in (
+        layers
+    ):
+        mx.eval(a)
+        _ = float(a)
+    for step in range(max_tokens):
+        mx.eval(a)
+"""
+    rep_utf8 = check_mlx_source(utf8_src, filename="utf8_loop_rules.py")
+    rule_ids = {f.rule_id for f in rep_utf8.findings}
+    assert "MLX_EVAL_IN_LAYER_LOOP" in rule_ids
+    assert "MLX_IMPLICIT_HOST_SYNC_IN_LOOP" in rule_ids
+    assert "MLX_SYNC_EVAL_IN_FOR_LOOP" in rule_ids
+
+    # 2. Large file (8,000 lines + loop with 400 calls) must scan linearly well under 2.0s.
+    filler = "# " + ("x" * 100) + "\n"
+    loop_calls = "\n".join(f"        acc = helper_{i % 10}(acc, i)" for i in range(400))
+    big_src = (
+        (filler * 8000)
+        + "def big_fn(items):\n"
+        + "    acc = 0\n"
+        + "    for i in range(len(items)):\n"
+        + loop_calls
+        + "\n    return acc\n"
+    )
+    t0 = time.perf_counter()
+    rep_big = check_mlx_source(big_src, filename="big_synthetic.py")
+    elapsed = time.perf_counter() - t0
+    assert not rep_big.findings
+    assert elapsed < 2.0, f"quadratic regression: big_synthetic scan took {elapsed:.2f}s"
+
+
+
 

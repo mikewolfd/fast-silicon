@@ -527,6 +527,8 @@ class _MlxAstChecker(ast.NodeVisitor):
         self._checked_metal_defs: set[int] = set()
         self._assign_lhs_names: dict[int, list[str]] = {}
         self.loop_stack: list[ast.AST] = []
+        self._loop_iter_src_cache: dict[int, str] = {}
+        self._layer_loop_cache: dict[int, bool] = {}
 
         # CoreML / ANE static AST tracking stacks
         self._file_uses_coreml: bool = _has_coreml_indicators(source, filename)
@@ -2065,11 +2067,43 @@ class _MlxAstChecker(ast.NodeVisitor):
                     f"Mixing `{ld}` and `{rd}` in binary op causes silent `float32` promotion; cast scales/arrays to matching `{ld if ld in _LOW_FLOAT_DTYPES else rd}`.",
                 )
 
+    def _fast_source_segment(self, node: ast.AST) -> str:
+        """O(span) slice from pre-split ``self.lines`` avoiding ``ast.get_source_segment``'s O(file) splitlines."""
+        lineno = getattr(node, "lineno", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        col = getattr(node, "col_offset", None)
+        end_col = getattr(node, "end_col_offset", None)
+        if lineno is None or end_lineno is None or col is None or end_col is None:
+            return ""
+        n_lines = len(self.lines)
+        if lineno < 1 or end_lineno > n_lines or end_lineno < lineno:
+            return ""
+        if lineno == end_lineno:
+            return self.lines[lineno - 1].encode("utf-8")[col:end_col].decode("utf-8", errors="replace")
+        parts = [self.lines[lineno - 1].encode("utf-8")[col:].decode("utf-8", errors="replace")]
+        for ln in range(lineno, end_lineno - 1):
+            parts.append(self.lines[ln])
+        parts.append(self.lines[end_lineno - 1].encode("utf-8")[:end_col].decode("utf-8", errors="replace"))
+        return "\n".join(parts)
+
+    def _loop_iter_source(self, loop_node: ast.For) -> str:
+        key = id(loop_node)
+        cached = self._loop_iter_src_cache.get(key)
+        if cached is None:
+            cached = self._fast_source_segment(loop_node.iter)
+            self._loop_iter_src_cache[key] = cached
+        return cached
+
     def _is_layer_loop(self, loop_node: ast.AST) -> bool:
         if not isinstance(loop_node, ast.For):
             return False
-        iter_src = ast.get_source_segment(self.source, loop_node.iter) or ""
-        return any(tok in iter_src for tok in ("layers", "NUM_LAYERS", "num_layers", "first_kv_shared"))
+        key = id(loop_node)
+        cached = self._layer_loop_cache.get(key)
+        if cached is None:
+            iter_src = self._loop_iter_source(loop_node)
+            cached = any(tok in iter_src for tok in ("layers", "NUM_LAYERS", "num_layers", "first_kv_shared"))
+            self._layer_loop_cache[key] = cached
+        return cached
 
     def _is_decode_or_chunk_loop(self, loop_node: ast.AST) -> bool:
         if not isinstance(loop_node, ast.For):
@@ -2084,7 +2118,7 @@ class _MlxAstChecker(ast.NodeVisitor):
             for elt in loop_node.target.elts:
                 if isinstance(elt, ast.Name):
                     tgt_names.add(elt.id)
-        iter_src = ast.get_source_segment(self.source, loop_node.iter) or ""
+        iter_src = self._loop_iter_source(loop_node)
         has_decode_tgt = bool(tgt_names & {"_step", "step", "tok_idx", "draft_step", "chunk_idx"})
         has_decode_iter = any(
             tok in iter_src
@@ -2296,28 +2330,31 @@ class _MlxAstChecker(ast.NodeVisitor):
                         node.lineno,
                         "Synchronous `mx.eval` inside decode/chunk `for` loop can stall device pipeline; pipeline with `mx.async_eval` or annotate `# guard: allow-eval` if host grammar requires sync.",
                     )
-            elif not is_setup_or_bench and not self._line_has_ignore(node.lineno, "sync"):
-                in_hot_loop = any(self._is_layer_loop(lp) or isinstance(lp, ast.While) for lp in self.loop_stack)
-                if in_hot_loop:
-                    # Implicit host-GPU sync on tracked MLX arrays (`.item()`, `.tolist()`, `float(x)`, `int(x)`, `np.asarray(x)`)
-                    sync_target: ast.AST | None = None
-                    sync_desc = ""
-                    if isinstance(node.func, ast.Attribute) and node.func.attr in ("item", "tolist") and not node.args:
-                        sync_target = node.func.value
-                        sync_desc = f".{node.func.attr}()"
-                    elif isinstance(node.func, ast.Name) and node.func.id in ("float", "int") and len(node.args) == 1:
-                        sync_target = node.args[0]
-                        sync_desc = f"{node.func.id}(...)"
-                    elif chain in ("np.asarray", "np.array") and node.args:
-                        sync_target = node.args[0]
-                        sync_desc = f"{chain}(...)"
-                    if sync_target is not None and self._infer_expr_dtype(sync_target) is not None:
-                        self._emit(
-                            "MLX_IMPLICIT_HOST_SYNC_IN_LOOP",
-                            "warning",
-                            node.lineno,
-                            f"Implicit host-GPU synchronization via `{sync_desc}` on tracked MLX array inside tight loop stalls GPU pipeline.",
-                        )
+            elif not is_setup_or_bench:
+                # Implicit host-GPU sync on tracked MLX arrays (`.item()`, `.tolist()`, `float(x)`, `int(x)`, `np.asarray(x)`)
+                sync_target: ast.AST | None = None
+                sync_desc = ""
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("item", "tolist") and not node.args:
+                    sync_target = node.func.value
+                    sync_desc = f".{node.func.attr}()"
+                elif isinstance(node.func, ast.Name) and node.func.id in ("float", "int") and len(node.args) == 1:
+                    sync_target = node.args[0]
+                    sync_desc = f"{node.func.id}(...)"
+                elif chain in ("np.asarray", "np.array") and node.args:
+                    sync_target = node.args[0]
+                    sync_desc = f"{chain}(...)"
+                if (
+                    sync_target is not None
+                    and not self._line_has_ignore(node.lineno, "sync")
+                    and any(self._is_layer_loop(lp) or isinstance(lp, ast.While) for lp in self.loop_stack)
+                    and self._infer_expr_dtype(sync_target) is not None
+                ):
+                    self._emit(
+                        "MLX_IMPLICIT_HOST_SYNC_IN_LOOP",
+                        "warning",
+                        node.lineno,
+                        f"Implicit host-GPU synchronization via `{sync_desc}` on tracked MLX array inside tight loop stalls GPU pipeline.",
+                    )
 
 
 def check_mlx_source(
