@@ -14,8 +14,9 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import inspect
 import json
+import logging
+import sqlite3
 import os
 from pathlib import Path
 import queue
@@ -30,7 +31,6 @@ import uuid
 import weakref
 
 from fast_shared.anthropic_api import (
-    ANTHROPIC_DEFAULT_VERSION,
     AnthropicAPIError,
     PrefillRateTracker,
     anthropic_error_type_for_status,
@@ -55,6 +55,12 @@ from fast_shared.worker_bridge import (
     extract_batch_chunk_target,
 )
 from fast_shared.cache_usage import client_stats
+from fast_shared.batch_journal import BatchJournal, FileRecord, JournalError, JournalFull
+from fast_shared.batch_recovery import (
+    PRIVATE_INPUT, PRIVATE_RESULTS, Progress, cleanup_committed, execution_identity, pending_rows,
+    publish_turn, read_results, snapshot_previous,
+)
+from fast_shared.batch_worker import RecoveryPending
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -240,6 +246,8 @@ class BatchFileStore:
         self._dir: Path | None = None
         self._closed: bool = False
         self._lock = threading.Lock()
+        self.before_upload: Callable[[], None] | None = None
+        self.journal: BatchJournal | None = None
         self._files: OrderedDict[str, StoredFileRecord] = OrderedDict()
 
     def _ensure_dir_locked(self) -> Path:
@@ -259,11 +267,23 @@ class BatchFileStore:
             self._dir = d
         return self._dir
 
+    def _public(self, record: FileRecord | None) -> StoredFileRecord | None:
+        if record is None or record.purpose in (PRIVATE_INPUT, PRIVATE_RESULTS):
+            return None
+        return StoredFileRecord(record.file_id, record.filename, record.purpose, record.num_bytes,
+                                record.created_at, self._explicit_dir / ".batch-journal" / (record.file_id + ".bin"))
+
     def create_file(self, content: bytes, *, filename: str, purpose: str) -> StoredFileRecord:
         if len(content) > self.max_file_bytes:
             raise _PayloadTooLargeError(
                 f"File payload ({len(content)} bytes) exceeds limit ({self.max_file_bytes} bytes)"
             )
+        if self.journal:
+            if purpose in (PRIVATE_INPUT, PRIVATE_RESULTS):
+                raise ValueError("Reserved file purpose")
+            if self.before_upload:
+                self.before_upload()
+            return self._public(self.journal.create_file(content, filename=_safe_filename(filename), purpose=purpose))
         file_id = f"file-{uuid.uuid4().hex[:24]}"
         safe_name = _safe_filename(filename)
         with self._lock:
@@ -283,7 +303,7 @@ class BatchFileStore:
         with self._lock:
             self._files[file_id] = rec
             self._files.move_to_end(file_id)
-            while len(self._files) > self.max_files:
+            while not self.journal and len(self._files) > self.max_files:
                 _, evicted = self._files.popitem(last=False)
                 try:
                     evicted.disk_path.unlink(missing_ok=True)
@@ -293,6 +313,8 @@ class BatchFileStore:
 
     def get_file(self, file_id: str) -> StoredFileRecord | None:
         with self._lock:
+            if self.journal:
+                return self._public(self.journal.get_file(file_id))
             rec = self._files.get(file_id)
             if rec is not None:
                 self._files.move_to_end(file_id)
@@ -302,6 +324,8 @@ class BatchFileStore:
         rec = self.get_file(file_id)
         if rec is None:
             return None
+        if self.journal:
+            return self.journal.read_bytes(file_id)
         try:
             return rec.disk_path.read_bytes()
         except OSError:
@@ -309,12 +333,17 @@ class BatchFileStore:
 
     def list_files(self, *, purpose: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            recs = list(reversed(self._files.values()))
+            if self.journal:
+                recs = [rec for f in self.journal.list_files() if (rec := self._public(f))]
+            else:
+                recs = list(reversed(self._files.values()))
         if purpose:
             recs = [r for r in recs if r.purpose == purpose]
         return [r.to_openai_dict() for r in recs]
 
     def delete_file(self, file_id: str) -> bool:
+        if self.journal:
+            return self.get_file(file_id) is not None and self.journal.delete_file(file_id)
         with self._lock:
             rec = self._files.pop(file_id, None)
         if rec is None:
@@ -326,6 +355,8 @@ class BatchFileStore:
         return True
 
     def close(self) -> None:
+        if self.journal:
+            self.journal.close()
         with self._lock:
             self._closed = True
             recs = list(self._files.values())
@@ -353,13 +384,14 @@ class OpenAIBatchJob:
     created_at: int
     metadata: dict[str, Any]
     items: list[dict[str, Any]]
-    status: Literal["validating", "in_progress", "finalizing", "completed", "failed", "cancelling", "cancelled"] = "in_progress"
+    status: Literal["validating", "in_progress", "finalizing", "completed", "failed", "cancelling", "cancelled", "expired"] = "in_progress"
     in_progress_at: int | None = None
     finalizing_at: int | None = None
     completed_at: int | None = None
     failed_at: int | None = None
     cancelling_at: int | None = None
     cancelled_at: int | None = None
+    expired_at: int | None = None
     output_file_id: str | None = None
     error_file_id: str | None = None
     errors: dict[str, Any] | None = None
@@ -369,6 +401,7 @@ class OpenAIBatchJob:
     hardware_batch_calls: int = 0
     fast_worker_job_ids: list[str] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    progress: Progress | None = None
 
     def to_openai_dict(self) -> dict[str, Any]:
         return {
@@ -387,7 +420,7 @@ class OpenAIBatchJob:
             "finalizing_at": self.finalizing_at,
             "completed_at": self.completed_at,
             "failed_at": self.failed_at,
-            "expired_at": None,
+            "expired_at": self.expired_at,
             "cancelling_at": self.cancelling_at,
             "cancelled_at": self.cancelled_at,
             "request_counts": {
@@ -417,6 +450,7 @@ class AnthropicBatchJob:
     hardware_batch_calls: int = 0
     fast_worker_job_ids: list[str] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    progress: Progress | None = None
 
     def to_anthropic_dict(self, *, base_url: str | None = None) -> dict[str, Any]:
         results_url: str | None = None
@@ -490,12 +524,25 @@ class BatchManager:
         self.embed_batch_texts = max(1, int(embed_batch_texts))
         self._prefill_tracker = PrefillRateTracker()
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._openai_batches: OrderedDict[str, OpenAIBatchJob] = OrderedDict()
         self._anthropic_batches: OrderedDict[str, AnthropicBatchJob] = OrderedDict()
         self._queue: queue.SimpleQueue[tuple[str, str] | None] = queue.SimpleQueue()
         self._closed = False
         self._worker: threading.Thread | None = None
+
+        self._shutdown = threading.Event()
+        self.journal = None
+        if storage_dir is not None:
+            self.journal = BatchJournal(storage_dir, max_files=max_files, max_batches=max_batches,
+                                        max_file_bytes=max_file_bytes)
+            self.file_store.journal = self.journal
+            self.file_store.before_upload = self._expire_terminal
+            try:
+                self._restore()
+            except BaseException:
+                self.journal.close()
+                raise
 
         self_ref = weakref.ref(self)
 
@@ -511,6 +558,186 @@ class BatchManager:
         import atexit
 
         atexit.register(_cleanup)
+
+    def _retire(self, batch_id):
+        self.journal.delete_batch(batch_id, retire_files=True)
+
+    def _expire_terminal(self):
+        cutoff = time.time() - 86400
+        with self._lock:
+            for jobs in (self._openai_batches, self._anthropic_batches):
+                for bid, existing in list(jobs.items()):
+                    if isinstance(existing, OpenAIBatchJob):
+                        end = (existing.completed_at or existing.failed_at or existing.cancelled_at
+                               or existing.expired_at)
+                    else:
+                        end = datetime.fromisoformat(existing.ended_at).timestamp() if existing.ended_at else None
+                    if end and end < cutoff:
+                        self._retire(bid)
+                        del jobs[bid]
+
+    def _admit(self, job, now, items, input_id):
+        self._expire_terminal()
+        opts = {}
+        endpoint = getattr(job, "endpoint", None)
+        if endpoint:
+            opts.update(endpoint=endpoint, metadata=job.metadata)
+            if endpoint == "/v1/responses":
+                opts["previous"] = snapshot_previous(items, self.response_store)
+        self.journal.create_batch(
+            job.batch_id, protocol="openai" if endpoint else "messages", input_file_id=input_id,
+            custom_ids=[item["custom_id"] for item in items], options=opts,
+            identity=execution_identity(self, items, embeddings=endpoint == "/v1/embeddings"),
+            created_at=now, expires_at=now + 86400,
+            # Serialized rows, response turns and up to two output files.
+            reserve_bytes=4 * self.file_store.max_file_bytes,
+        )
+
+    def _restore(self):
+        if self.response_store is not None:
+            for turn in self.journal.stored_turns():
+                publish_turn(self.response_store, self.journal, turn)
+        records = self.journal.list_batches()
+        pinned = {r.input_file_id for r in records} | {r.output_file_id for r in records}
+        for file in self.journal.list_files():
+            if file.purpose in (PRIVATE_INPUT, PRIVATE_RESULTS) and file.file_id not in pinned:
+                self.journal.delete_file(file.file_id)
+        pending = []
+        for record in reversed(records):
+            bid = record.batch_id
+            active = record.ended_at is None
+            raw = self.journal.read_bytes(record.input_file_id) if active else None
+            count = 0
+            while page := self.journal.row_metadata(bid, start=count):
+                count += len(page)
+            if record.protocol == "openai":
+                endpoint = record.options["endpoint"]
+                job = OpenAIBatchJob(
+                    bid, endpoint, record.input_file_id, "24h", record.created_at, record.options["metadata"],
+                    self._parse_input(raw, endpoint) if active else [], total_count=count,
+                    in_progress_at=record.created_at, cancelling_at=record.cancelling_at,
+                    status=record.status, output_file_id=record.output_file_id, error_file_id=record.error_file_id,
+                )
+                if not active:
+                    setattr(job, record.status + "_at", record.ended_at)
+                self._openai_batches[bid] = job
+                kind = "openai"
+            else:
+                job = AnthropicBatchJob(bid, _iso_utc(record.created_at), _iso_utc(record.expires_at),
+                                        json.loads(raw) if active else [], processing_count=count,
+                                        results_file_id=record.output_file_id)
+                if record.cancelling_at:
+                    job.processing_status = "canceling"
+                    job.cancel_initiated_at = _iso_utc(record.cancelling_at)
+                if not active:
+                    job.processing_status = "ended"
+                    job.ended_at = _iso_utc(record.ended_at)
+                self._anthropic_batches[bid] = job
+                kind = "anthropic"
+            if record.cancelling_at:
+                job.cancel_event.set()
+            for _, state in self.journal.dispatches(bid):
+                if state.get("job_id"):
+                    job.fast_worker_job_ids.append(state["job_id"])
+            for _, result in read_results(self.journal, bid):
+                self._count(job, result)
+            if not active and kind == "anthropic":
+                if record.status == "cancelled":
+                    job.canceled_count = job.processing_count
+                elif record.status == "expired":
+                    job.expired_count = job.processing_count
+                else:
+                    job.errored_count += job.processing_count
+                job.processing_count = 0
+            if active:
+                pending.append((kind, bid))
+            else:
+                self._cleanup_jobs(bid)
+        if pending:
+            with self._lock:
+                self._ensure_worker_started_locked()
+            for item in pending:
+                self._queue.put(item)
+
+    def _cleanup_jobs(self, batch_id):
+        for _, state in self.journal.dispatches(batch_id):
+            cleanup_committed(state)
+
+    @staticmethod
+    def _count(job, result):
+        if isinstance(job, OpenAIBatchJob):
+            if 200 <= result["response"]["status_code"] < 300:
+                job.completed_count += 1
+            else:
+                job.failed_count += 1
+        else:
+            job.processing_count -= 1
+            if result["result"]["type"] == "succeeded":
+                job.succeeded_count += 1
+            else:
+                job.errored_count += 1
+
+    def _record(self, job, results, idx, result):
+        with self._lock:
+            if idx in results or (job.progress and job.cancel_event.is_set()):
+                return
+            if job.progress:
+                entries = [(r.ordinal, r.result) for r in job.progress.stage(idx, result)]
+            else:
+                entries = [(idx, result)]
+            for index, row in entries:
+                self._count(job, row)
+                if isinstance(job, OpenAIBatchJob):
+                    results[index] = (200 <= row["response"]["status_code"] < 300, row)
+                else:
+                    results[index] = row
+
+    def _restart(self, job):
+        record = self.journal.get_batch(job.batch_id)
+        progress = job.progress = Progress(self.journal, record, self._shutdown, self.response_store)
+        items = job.items if isinstance(job, OpenAIBatchJob) else job.requests
+        results = dict(read_results(self.journal, job.batch_id))
+        with self._lock:
+            if isinstance(job, OpenAIBatchJob):
+                job.completed_count = job.failed_count = 0
+            else:
+                job.processing_count = len(items)
+                job.succeeded_count = job.errored_count = job.canceled_count = job.expired_count = 0
+            for row in results.values():
+                self._count(job, row)
+        if len(results) == len(items) and not progress.saved:
+            return results
+        changed = execution_identity(
+            self, items, embeddings=record.options.get("endpoint") == "/v1/embeddings",
+        ) != record.identity
+        if job.cancel_event.is_set() or changed or time.time() >= record.expires_at:
+            progress.cancel(self.fast_worker_executor)
+            if changed and not job.cancel_event.is_set():
+                raise JournalError("Batch execution configuration changed")
+        return results
+
+    def _finish_durable(self, job, status, output=None, errors=None):
+        # Caller holds the same lock as both cancellation handlers.
+        if status in ("cancelled", "expired") and job.progress and job.progress.state:
+            if job.progress.state.get("phase") != "terminal":
+                # Cancellation may have landed between _restart and grouping.
+                raise RecoveryPending("Reconciling outstanding worker before publication")
+        rec = self.journal.finish(job.batch_id, status, output=output, errors=errors)
+        if isinstance(job, OpenAIBatchJob):
+            job.output_file_id, job.error_file_id = rec.output_file_id, rec.error_file_id
+            job.status = status
+            setattr(job, status + "_at", rec.ended_at)
+            job.items.clear()
+        else:
+            job.results_file_id = rec.output_file_id
+            job.processing_status = "ended"
+            job.ended_at = _iso_utc(rec.ended_at)
+            if status == "failed":
+                job.errored_count += job.processing_count
+            job.processing_count = 0
+            job.requests.clear()
+        job.progress = None
+        self._cleanup_jobs(job.batch_id)
 
     def _ensure_worker_started_locked(self) -> None:
         if self._closed:
@@ -538,14 +765,17 @@ class BatchManager:
                 return
             self._closed = True
             worker = self._worker
-            for job in self._openai_batches.values():
-                job.cancel_event.set()
-            for job in self._anthropic_batches.values():
-                job.cancel_event.set()
+            self._shutdown.set()
+            if self.journal is None:
+                for job in (*self._openai_batches.values(), *self._anthropic_batches.values()):
+                    job.cancel_event.set()
         if worker is not None:
             self._queue.put(None)
             if worker.is_alive() and worker is not threading.current_thread():
                 worker.join(timeout=5.0)
+                if worker.is_alive() and self.journal:
+                    # Never release the writer lock under a still-running local engine.
+                    return
         self.file_store.close()
 
     def _resolve_chat_target(
@@ -575,15 +805,20 @@ class BatchManager:
         *,
         job: OpenAIBatchJob | AnthropicBatchJob,
         model_id: str,
+        members: list[int],
         obj: Any,
         prompts: list[Any],
         kw: dict[str, Any],
         kind: Literal["chat", "completions"],
     ) -> Any:
+        recovery = job.progress.begin(members) if job.progress else None
         if self.fast_worker_executor is not None:
-            client, _ = self.fast_worker_executor.resolve_client()
+            resumed = recovery and recovery.load()
+            client = None if resumed else self.fast_worker_executor.resolve_client()[0]
             target = self._resolve_chunk_target(model_id, obj)
-            if client is not None and target is not None:
+            if resumed and target is None:
+                raise RecoveryPending("Cannot resume without the original target")
+            if (resumed or client is not None) and target is not None:
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
@@ -599,6 +834,7 @@ class BatchManager:
                     work_dir=self._chunk_work_dir(),
                     cancel_event=job.cancel_event,
                     on_job_submitted=lambda jid: self._record_fw_job_id(job, jid),
+                    **({"recovery": recovery} if recovery else {}),
                 )
                 return deserialize_batch_result(raw_out)
         engine = getattr(obj, "engine", obj)
@@ -613,13 +849,18 @@ class BatchManager:
         *,
         job: OpenAIBatchJob,
         model_id: str,
+        members: list[int],
         eng: Any,
         embed_req: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
+        recovery = job.progress.begin(members) if job.progress else None
         if self.fast_worker_executor is not None:
-            client, _ = self.fast_worker_executor.resolve_client()
+            resumed = recovery and recovery.load()
+            client = None if resumed else self.fast_worker_executor.resolve_client()[0]
             target = self._resolve_chunk_target(model_id, eng)
-            if client is not None and target is not None:
+            if resumed and target is None:
+                raise RecoveryPending("Cannot resume without the original target")
+            if (resumed or client is not None) and target is not None:
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
@@ -634,6 +875,7 @@ class BatchManager:
                     work_dir=self._chunk_work_dir(),
                     cancel_event=job.cancel_event,
                     on_job_submitted=lambda jid: self._record_fw_job_id(job, jid),
+                    **({"recovery": recovery} if recovery else {}),
                 )
                 status = int(raw_out.get("status", 200))
                 payload = raw_out.get("payload")
@@ -642,29 +884,15 @@ class BatchManager:
 
     def _record_fw_job_id(self, job: OpenAIBatchJob | AnthropicBatchJob, fw_job_id: str) -> None:
         with self._lock:
-            job.fast_worker_job_ids.append(str(fw_job_id))
+            if fw_job_id not in job.fast_worker_job_ids:
+                job.fast_worker_job_ids.append(str(fw_job_id))
 
     # ------------------------------------------------------------------
     # OpenAI Batch API management
     # ------------------------------------------------------------------
 
-    def create_openai_batch(self, req: Mapping[str, Any]) -> OpenAIBatchJob:
-        input_file_id = str(req.get("input_file_id") or "").strip()
-        if not input_file_id:
-            raise ValueError("`input_file_id` is required")
-        endpoint = str(req.get("endpoint") or "").strip()
-        if endpoint not in SUPPORTED_OPENAI_BATCH_ENDPOINTS:
-            raise ValueError(
-                f"Unsupported batch `endpoint` {endpoint!r}; choose from {sorted(SUPPORTED_OPENAI_BATCH_ENDPOINTS)}"
-            )
-        completion_window = str(req.get("completion_window") or "24h").strip()
-        if completion_window != "24h":
-            raise ValueError(f"Unsupported `completion_window` {completion_window!r}; only '24h' is supported")
-
-        raw_bytes = self.file_store.read_bytes(input_file_id)
-        if raw_bytes is None:
-            raise KeyError(f"Input file `{input_file_id}` not found")
-
+    @staticmethod
+    def _parse_input(raw_bytes: bytes, endpoint: str) -> list[dict[str, Any]]:
         lines = [ln.strip() for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
         if not lines:
             raise ValueError("Batch input file contains no JSONL request lines")
@@ -695,6 +923,27 @@ class BatchManager:
                 raise ValueError(f"Line {line_no} `body` must be a JSON object")
             items.append({"custom_id": cid, "url": url, "body": dict(body)})
 
+        return items
+
+    def create_openai_batch(self, req: Mapping[str, Any]) -> OpenAIBatchJob:
+        input_file_id = str(req.get("input_file_id") or "").strip()
+        if not input_file_id:
+            raise ValueError("`input_file_id` is required")
+        endpoint = str(req.get("endpoint") or "").strip()
+        if endpoint not in SUPPORTED_OPENAI_BATCH_ENDPOINTS:
+            raise ValueError(
+                f"Unsupported batch `endpoint` {endpoint!r}; choose from {sorted(SUPPORTED_OPENAI_BATCH_ENDPOINTS)}"
+            )
+        completion_window = str(req.get("completion_window") or "24h").strip()
+        if completion_window != "24h":
+            raise ValueError(f"Unsupported `completion_window` {completion_window!r}; only '24h' is supported")
+
+        raw_bytes = self.file_store.read_bytes(input_file_id)
+        if raw_bytes is None:
+            raise KeyError(f"Input file `{input_file_id}` not found")
+
+        items = self._parse_input(raw_bytes, endpoint)
+
         metadata = dict(req["metadata"]) if isinstance(req.get("metadata"), Mapping) else {}
         now = int(time.time())
         batch_id = f"batch_{uuid.uuid4().hex[:24]}"
@@ -711,9 +960,11 @@ class BatchManager:
         )
         with self._lock:
             self._ensure_worker_started_locked()
+            if self.journal:
+                self._admit(job, now, items, input_file_id)
             self._openai_batches[batch_id] = job
             self._openai_batches.move_to_end(batch_id)
-            while len(self._openai_batches) > self.max_batches:
+            while not self.journal and len(self._openai_batches) > self.max_batches:
                 self._openai_batches.popitem(last=False)
         self._queue.put(("openai", batch_id))
         return job
@@ -739,6 +990,8 @@ class BatchManager:
             if job is None:
                 return None
             if job.status in ("validating", "in_progress", "finalizing"):
+                if self.journal:
+                    self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.status = "cancelling"
                 job.cancelling_at = int(time.time())
@@ -750,6 +1003,8 @@ class BatchManager:
             if job is None:
                 return None
             if job.status in ("validating", "in_progress", "finalizing"):
+                if self.journal:
+                    self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.status = "cancelling"
                 job.cancelling_at = int(time.time())
@@ -797,9 +1052,18 @@ class BatchManager:
         )
         with self._lock:
             self._ensure_worker_started_locked()
+            if self.journal:
+                self._expire_terminal()
+                data = json.dumps(parsed, ensure_ascii=False).encode()
+                source = self.journal.create_file(data, filename="messages.json", purpose=PRIVATE_INPUT)
+                try:
+                    self._admit(job, int(now_epoch), parsed, source.file_id)
+                except Exception:
+                    self.journal.delete_file(source.file_id)
+                    raise
             self._anthropic_batches[batch_id] = job
             self._anthropic_batches.move_to_end(batch_id)
-            while len(self._anthropic_batches) > self.max_batches:
+            while not self.journal and len(self._anthropic_batches) > self.max_batches:
                 self._anthropic_batches.popitem(last=False)
         self._queue.put(("anthropic", batch_id))
         return job
@@ -825,6 +1089,8 @@ class BatchManager:
             if job is None:
                 return None
             if job.processing_status == "in_progress":
+                if self.journal:
+                    self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.processing_status = "canceling"
                 job.cancel_initiated_at = _iso_utc()
@@ -836,6 +1102,8 @@ class BatchManager:
             if job is None:
                 return None
             if job.processing_status == "in_progress":
+                if self.journal:
+                    self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.processing_status = "canceling"
                 job.cancel_initiated_at = _iso_utc()
@@ -849,9 +1117,11 @@ class BatchManager:
                 return False, False
             if job.processing_status != "ended":
                 return True, False
+            if self.journal:
+                self._retire(batch_id)
             self._anthropic_batches.pop(batch_id, None)
             fid = job.results_file_id
-        if fid:
+        if fid and not self.journal:
             self.file_store.delete_file(fid)
         return True, True
 
@@ -861,48 +1131,74 @@ class BatchManager:
             job = self._anthropic_batches.get(batch_id)
             if job is None:
                 return "not_found", None
-            if job.processing_status != "ended" or job.results_file_id is None:
+            if job.processing_status != "ended":
                 return "in_progress", None
             fid = job.results_file_id
-        data = self.file_store.read_bytes(fid)
-        return ("ready", data if data is not None else b"")
+        try:
+            data = (self.journal or self.file_store).read_bytes(fid) if fid else None
+        except JournalError:
+            data = None
+        return ("ready", data) if data is not None else ("failed", None)
 
     # ------------------------------------------------------------------
     # Worker loop & True Hardware-Batched Execution
     # ------------------------------------------------------------------
 
     def _worker_loop(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            kind, batch_id = item
-            try:
-                if kind == "openai":
-                    self._execute_openai_batch(batch_id)
-                elif kind == "anthropic":
-                    self._execute_anthropic_batch(batch_id)
-            except Exception:
-                # Guard worker thread against crashing on unexpected errors
-                with self._lock:
-                    if kind == "openai" and batch_id in self._openai_batches:
-                        j = self._openai_batches[batch_id]
-                        if j.status not in ("completed", "cancelled", "failed"):
-                            j.status = "failed"
-                            j.failed_at = int(time.time())
-                    elif kind == "anthropic" and batch_id in self._anthropic_batches:
-                        aj = self._anthropic_batches[batch_id]
-                        if aj.processing_status != "ended":
-                            aj.processing_count = 0
-                            aj.processing_status = "ended"
-                            aj.ended_at = _iso_utc()
+        try:
+            while not self._shutdown.is_set():
+                item = self._queue.get()
+                if item is None:
+                    return
+                kind, batch_id = item
+                job = (self._openai_batches if kind == "openai" else self._anthropic_batches).get(batch_id)
+                if job is None:
+                    continue
+                try:
+                    if kind == "openai":
+                        self._execute_openai_batch(batch_id)
+                    else:
+                        self._execute_anthropic_batch(batch_id)
+                    continue
+                except Exception as exc:
+                    if not self.journal:
+                        with self._lock:
+                            if kind == "openai":
+                                job.status = "failed"
+                                job.failed_at = int(time.time())
+                            else:
+                                job.processing_count = 0
+                                job.processing_status = "ended"
+                                job.ended_at = _iso_utc()
+                        continue
+                    if isinstance(exc, (RecoveryPending, OSError, sqlite3.OperationalError)):
+                        # Only durable execution has an identity with which to reattach.
+                        logging.getLogger(__name__).warning("Batch %s paused (%s)", batch_id, type(exc).__name__)
+                        if not self._shutdown.wait(0.5):
+                            self._queue.put(item)
+                        continue
+                    logging.getLogger(__name__).exception("Batch %s failed", batch_id)
+                    try:
+                        if job.progress:
+                            job.progress.cancel(self.fast_worker_executor)
+                        with self._lock:
+                            if self.journal.get_batch(batch_id).ended_at is None:
+                                self._finish_durable(job, "failed")
+                        continue
+                    except (RecoveryPending, JournalError, sqlite3.Error, OSError):
+                        logging.getLogger(__name__).warning("Batch %s awaiting reconciliation", batch_id)
+                if not self._shutdown.wait(0.5):
+                    self._queue.put(item)
+        finally:
+            if self.journal and self._shutdown.is_set():
+                self.file_store.close()
 
     def _execute_openai_batch(self, batch_id: str) -> None:
         with self._lock:
             job = self._openai_batches.get(batch_id)
             if job is None:
                 return
-            if job.cancel_event.is_set():
+            if not self.journal and job.cancel_event.is_set():
                 job.status = "cancelled"
                 job.cancelled_at = int(time.time())
                 return
@@ -910,7 +1206,14 @@ class BatchManager:
             endpoint = job.endpoint
 
         results_by_idx: dict[int, tuple[bool, dict[str, Any]]] = {}
-        if endpoint == "/v1/embeddings":
+        expired = False
+        if self.journal:
+            for index, row in self._restart(job).items():
+                results_by_idx[index] = (200 <= row["response"]["status_code"] < 300, row)
+            expired = len(results_by_idx) < job.total_count and time.time() >= job.progress.record.expires_at
+        if expired or job.cancel_event.is_set():
+            pass
+        elif endpoint == "/v1/embeddings":
             self._run_openai_embeddings_batch(job, items, results_by_idx)
         elif endpoint == "/v1/chat/completions":
             self._run_openai_chat_batch(job, items, results_by_idx)
@@ -921,7 +1224,7 @@ class BatchManager:
 
         with self._lock:
             # Keep a cancelled request in "cancelling" until its files are readable.
-            if not job.cancel_event.is_set():
+            if not self.journal and not job.cancel_event.is_set():
                 job.status = "finalizing"
                 job.finalizing_at = int(time.time())
 
@@ -938,6 +1241,13 @@ class BatchManager:
             else:
                 err_lines.append(serialized)
 
+        if self.journal:
+            output = ("\n".join(out_lines) + "\n").encode() if out_lines else None
+            errors = ("\n".join(err_lines) + "\n").encode() if err_lines else None
+            with self._lock:
+                status = "cancelled" if job.cancel_event.is_set() else "expired" if expired else "completed"
+                self._finish_durable(job, status, output, errors)
+            return
         out_fid: str | None = None
         err_fid: str | None = None
         if out_lines:
@@ -975,7 +1285,6 @@ class BatchManager:
         status_code: int,
         body: dict[str, Any],
     ) -> None:
-        ok = 200 <= int(status_code) < 300
         rec = {
             "id": f"batch_req_{uuid.uuid4().hex[:20]}",
             "custom_id": custom_id,
@@ -986,12 +1295,7 @@ class BatchManager:
             },
             "error": None,
         }
-        results_by_idx[idx] = (ok, rec)
-        with self._lock:
-            if ok:
-                job.completed_count += 1
-            else:
-                job.failed_count += 1
+        self._record(job, results_by_idx, idx, rec)
 
     def _run_openai_embeddings_batch(
         self,
@@ -1001,7 +1305,7 @@ class BatchManager:
     ) -> None:
         """Flatten compatible embedding batch items into single hetero ANE+GPU calls."""
         groups: dict[tuple[Any, ...], list[tuple[int, str, str, list[str], dict[str, Any]]]] = {}
-        for idx, item in enumerate(items):
+        for idx, item in pending_rows(job, items, results_by_idx):
             if job.cancel_event.is_set():
                 return
             cid = item["custom_id"]
@@ -1033,22 +1337,17 @@ class BatchManager:
                     body={"error": {"message": "`input` must be a string or list of strings", "type": "invalid_request_error"}},
                 )
                 continue
-            gkey = (
-                mid,
-                str(body.get("encoding_format") or "float").lower(),
-                body.get("dimensions"),
-                body.get("mode"),
-                bool(body.get("add_query_prefix", False)),
-                bool(body.get("add_document_prefix", False)),
-                body.get("prefix"),
-                body.get("prompt_name"),
-            )
+            if len(texts) > self.embed_batch_texts:
+                self._record_openai_item(job, results_by_idx, idx, cid, status_code=400,
+                    body={"error": {"message": "Embedding row exceeds text limit", "type": "invalid_request_error"}})
+                continue
+            options = {k: v for k, v in body.items() if k not in ("input", "model")}
+            gkey = (mid, _kwarg_signature(options))
             groups.setdefault(gkey, []).append((idx, cid, str(raw_model or mid), texts, body))
 
         for gkey, group_items in groups.items():
             mid = gkey[0]
             eng = self.emb_map[mid]
-            lock = self.emb_locks[mid]
 
             # Chunk by total flattened text count so very large batches stay memory-bounded
             chunk: list[tuple[int, str, str, list[str], dict[str, Any]]] = []
@@ -1065,10 +1364,13 @@ class BatchManager:
                 try:
                     status, payload = self._execute_embed_chunk(
                         job=job,
+                        members=[e[0] for e in chunk],
                         model_id=mid,
                         eng=eng,
                         embed_req=sample_body,
                     )
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     if job.cancel_event.is_set():
                         return
@@ -1078,15 +1380,12 @@ class BatchManager:
                 if job.cancel_event.is_set():
                     return
                 if status != 200 or not isinstance(payload.get("data"), list) or len(payload["data"]) != len(chunk_texts):
-                    # Fallback per-item so one malformed dimensions/format doesn't poison siblings
-                    for it_idx, it_cid, _, _, it_body in chunk:
-                        if job.cancel_event.is_set():
-                            return
-                        try:
-                            st_i, pl_i = run_embedding_request(eng, it_body, model_name=mid, lock=lock)
-                        except Exception as exc:
-                            st_i, pl_i = 500, {"error": {"message": str(exc), "type": "server_error"}}
-                        self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=st_i, body=pl_i)
+                    # A worker may already have executed. Never retry via the local engine.
+                    if status == 200:
+                        status = 500
+                        payload = {"error": {"message": "Malformed embedding response", "type": "server_error"}}
+                    for it_idx, it_cid, *_ in chunk:
+                        self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=status, body=payload)
                     return
 
                 all_data = payload["data"]
@@ -1142,7 +1441,7 @@ class BatchManager:
         grouped: dict[tuple[str, str], list[tuple[int, str, str, list[dict[str, Any]], dict[str, Any]]]] = {}
         fallback_items: list[tuple[int, str, str, Any, dict[str, Any]]] = []
 
-        for idx, item in enumerate(items):
+        for idx, item in pending_rows(job, items, results_by_idx):
             if job.cancel_event.is_set():
                 return
             cid = item["custom_id"]
@@ -1202,6 +1501,8 @@ class BatchManager:
                         eff_msgs = _inject_tools_system(eff_msgs, raw_tools)
                 eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
                 sig = _kwarg_signature(eff_kw)
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 self._record_openai_item(
                     job,
@@ -1229,6 +1530,7 @@ class BatchManager:
                 try:
                     res = self._execute_generate_chunk(
                         job=job,
+                        members=[e[0] for e in chunk],
                         model_id=mid,
                         obj=obj,
                         prompts=prompts,
@@ -1242,6 +1544,8 @@ class BatchManager:
                     for (it_idx, it_cid, req_lbl, _, _), gen_item in zip(chunk, res_items):
                         payload = build_chat_completion(req_lbl, gen_item, stats=res_stats, extra_key=extra_key)
                         self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=200, body=payload)
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     if job.cancel_event.is_set():
                         return
@@ -1258,6 +1562,8 @@ class BatchManager:
         for idx, cid, mid, obj, body in fallback_items:
             if job.cancel_event.is_set():
                 return
+            if job.progress:
+                job.progress.before_fallback()
             with self._lock:
                 job.hardware_batch_calls += 1
             try:
@@ -1270,6 +1576,8 @@ class BatchManager:
                     status_code=st,
                     body=(dict(payload) if isinstance(payload, Mapping) else {}),
                 )
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 self._record_openai_item(
                     job,
@@ -1289,7 +1597,7 @@ class BatchManager:
         grouped: dict[tuple[str, str], list[tuple[int, str, str, str, dict[str, Any]]]] = {}
         fallback_items: list[tuple[int, str, str, Any, dict[str, Any]]] = []
 
-        for idx, item in enumerate(items):
+        for idx, item in pending_rows(job, items, results_by_idx):
             if job.cancel_event.is_set():
                 return
             cid = item["custom_id"]
@@ -1317,6 +1625,8 @@ class BatchManager:
                     kw = _completion_kwargs(body, engine, default_ws)
                     eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
                     sig = _kwarg_signature(eff_kw)
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     self._record_openai_item(
                         job,
@@ -1345,6 +1655,7 @@ class BatchManager:
                 try:
                     res = self._execute_generate_chunk(
                         job=job,
+                        members=[e[0] for e in chunk],
                         model_id=mid,
                         obj=obj,
                         prompts=prompts,
@@ -1358,6 +1669,8 @@ class BatchManager:
                     for (it_idx, it_cid, req_lbl, _, _), gen_item in zip(chunk, res_items):
                         payload = build_text_completion(req_lbl, [gen_item], stats=res_stats, extra_key=extra_key)
                         self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=200, body=payload)
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     if job.cancel_event.is_set():
                         return
@@ -1374,6 +1687,8 @@ class BatchManager:
         for idx, cid, mid, obj, body in fallback_items:
             if job.cancel_event.is_set():
                 return
+            if job.progress:
+                job.progress.before_fallback()
             with self._lock:
                 job.hardware_batch_calls += 1
             try:
@@ -1386,6 +1701,8 @@ class BatchManager:
                     status_code=st,
                     body=(dict(payload) if isinstance(payload, Mapping) else {}),
                 )
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 self._record_openai_item(
                     job,
@@ -1406,7 +1723,7 @@ class BatchManager:
         grouped: dict[tuple[str, str], list[tuple[int, str, str, Any, list[dict[str, Any]], dict[str, Any]]]] = {}
         fallback_items: list[tuple[int, str, str, Any, dict[str, Any]]] = []
 
-        for idx, item in enumerate(items):
+        for idx, item in pending_rows(job, items, results_by_idx):
             if job.cancel_event.is_set():
                 return
             cid = item["custom_id"]
@@ -1425,12 +1742,12 @@ class BatchManager:
                 )
                 continue
 
-            if body.get("previous_response_id"):
+            if not job.progress and body.get("previous_response_id"):
                 fallback_items.append((idx, cid, mid, obj, body))
                 continue
 
             try:
-                translated = translate_responses_request(body, resolved_model=mid, store=self.response_store)
+                translated = translate_responses_request(body, resolved_model=mid, store=job.progress.turns if job.progress else self.response_store)
             except ResponsesAPIError as exc:
                 self._record_openai_item(job, results_by_idx, idx, cid, status_code=exc.status, body=exc.to_payload())
                 continue
@@ -1457,6 +1774,8 @@ class BatchManager:
                         eff_msgs = _inject_tools_system(eff_msgs, raw_tools)
                 eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
                 sig = _kwarg_signature(eff_kw)
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 self._record_openai_item(
                     job,
@@ -1482,6 +1801,7 @@ class BatchManager:
                 try:
                     res = self._execute_generate_chunk(
                         job=job,
+                        members=[e[0] for e in chunk],
                         model_id=mid,
                         obj=obj,
                         prompts=prompts,
@@ -1501,9 +1821,11 @@ class BatchManager:
                             model_label=req_lbl,
                             oai_payload=oai_pl,
                             translated=translated,
-                            store=self.response_store,
+                            store=job.progress.turns if job.progress else self.response_store,
                         )
                         self._record_openai_item(job, results_by_idx, it_idx, it_cid, status_code=200, body=resp_obj)
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     if job.cancel_event.is_set():
                         return
@@ -1520,6 +1842,8 @@ class BatchManager:
         for idx, cid, mid, obj, body in fallback_items:
             if job.cancel_event.is_set():
                 return
+            if job.progress:
+                job.progress.before_fallback()
             with self._lock:
                 job.hardware_batch_calls += 1
             try:
@@ -1528,7 +1852,7 @@ class BatchManager:
                     body,
                     model_name=mid,
                     lock=self.chat_locks[mid],
-                    store=self.response_store,
+                    store=job.progress.turns if job.progress else self.response_store,
                 )
                 self._record_openai_item(
                     job,
@@ -1540,6 +1864,8 @@ class BatchManager:
                 )
             except ResponsesAPIError as exc:
                 self._record_openai_item(job, results_by_idx, idx, cid, status_code=exc.status, body=exc.to_payload())
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 self._record_openai_item(
                     job,
@@ -1562,32 +1888,25 @@ class BatchManager:
         grouped: dict[tuple[str, str], list[tuple[int, str, Any, list[dict[str, Any]], dict[str, Any]]]] = {}
         fallback_items: list[tuple[int, str, str, Any, dict[str, Any]]] = []
 
+        expired = False
+        if self.journal:
+            results_by_idx.update(self._restart(job))
+            expired = len(results_by_idx) < len(reqs) and time.time() >= job.progress.record.expires_at
+
         def _mark_errored(idx: int, cid: str, err_type: str, msg: str) -> None:
-            results_by_idx[idx] = {
-                "custom_id": cid,
-                "result": {
-                    "type": "errored",
-                    "error": build_anthropic_error(msg, error_type=err_type),
+            self._record(job, results_by_idx, idx, {
+                "custom_id": cid, "result": {
+                    "type": "errored", "error": build_anthropic_error(msg, error_type=err_type),
                 },
-            }
-            with self._lock:
-                job.processing_count = max(0, job.processing_count - 1)
-                job.errored_count += 1
+            })
 
         def _mark_succeeded(idx: int, cid: str, msg_obj: dict[str, Any]) -> None:
-            results_by_idx[idx] = {
-                "custom_id": cid,
-                "result": {
-                    "type": "succeeded",
-                    "message": msg_obj,
-                },
-            }
-            with self._lock:
-                job.processing_count = max(0, job.processing_count - 1)
-                job.succeeded_count += 1
+            self._record(job, results_by_idx, idx, {
+                "custom_id": cid, "result": {"type": "succeeded", "message": msg_obj},
+            })
 
-        for idx, item in enumerate(reqs):
-            if job.cancel_event.is_set():
+        for idx, item in pending_rows(job, reqs, results_by_idx):
+            if job.cancel_event.is_set() or expired:
                 break
             cid = item["custom_id"]
             params = dict(item["params"])
@@ -1636,6 +1955,8 @@ class BatchManager:
                         eff_msgs = _inject_tools_system(eff_msgs, translated.tools)
                 eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
                 sig = _kwarg_signature(eff_kw)
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 _mark_errored(idx, cid, "invalid_request_error", str(exc))
                 continue
@@ -1655,6 +1976,7 @@ class BatchManager:
                 try:
                     res = self._execute_generate_chunk(
                         job=job,
+                        members=[e[0] for e in chunk],
                         model_id=mid,
                         obj=obj,
                         prompts=prompts,
@@ -1677,6 +1999,8 @@ class BatchManager:
                             cache_breakpoints=len(translated.cache_breakpoints),
                         )
                         _mark_succeeded(it_idx, it_cid, msg_obj)
+                except (RecoveryPending, JournalError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     if job.cancel_event.is_set():
                         break
@@ -1686,6 +2010,8 @@ class BatchManager:
         for idx, cid, mid, obj, params in fallback_items:
             if job.cancel_event.is_set():
                 break
+            if job.progress:
+                job.progress.before_fallback()
             with self._lock:
                 job.hardware_batch_calls += 1
             try:
@@ -1706,21 +2032,32 @@ class BatchManager:
                         str(err_obj.get("type") or anthropic_error_type_for_status(res.status)),
                         str(err_obj.get("message") or "Anthropic message batch error"),
                     )
+            except (RecoveryPending, JournalError, sqlite3.Error):
+                raise
             except Exception as exc:
                 _mark_errored(idx, cid, "api_error", str(exc))
 
-        # Any remaining unprocessed items (due to cancellation) are marked `canceled`.
+        expired = expired and not job.cancel_event.is_set()
+        # Messages always returns a row for every original ordinal.
         for idx, item in enumerate(reqs):
             if idx not in results_by_idx:
                 results_by_idx[idx] = {
                     "custom_id": item["custom_id"],
-                    "result": {"type": "canceled"},
+                    "result": {"type": "expired" if expired else "canceled"},
                 }
                 with self._lock:
                     job.processing_count = max(0, job.processing_count - 1)
-                    job.canceled_count += 1
+                    if expired:
+                        job.expired_count += 1
+                    else:
+                        job.canceled_count += 1
 
         jsonl_lines = [json.dumps(results_by_idx[i], ensure_ascii=False) for i in range(len(reqs))]
+        if self.journal:
+            with self._lock:
+                status = "cancelled" if job.cancel_event.is_set() else "expired" if expired else "completed"
+                self._finish_durable(job, status, ("\n".join(jsonl_lines) + "\n").encode())
+            return
         res_rec = self.file_store.create_file(
             ("\n".join(jsonl_lines) + "\n").encode("utf-8"),
             filename=f"{batch_id}_results.jsonl",
@@ -1931,6 +2268,10 @@ def attach_batch_routes(
                                 extra_headers={"anthropic-version": anth_ver},
                             )
                             return
+                        if state == "failed":
+                            send_anthropic_json(self, 500, build_anthropic_error(
+                                "Batch results unavailable", error_type="api_error"))
+                            return
                         if state == "in_progress":
                             send_anthropic_json(
                                 self,
@@ -1976,7 +2317,11 @@ def attach_batch_routes(
                 if clean_path.startswith(fprefix):
                     fid = unquote(clean_path[len(fprefix) :]).strip("/")
                     if "/" not in fid:
-                        deleted = mgr.file_store.delete_file(fid)
+                        try:
+                            deleted = mgr.file_store.delete_file(fid)
+                        except JournalError as exc:
+                            self._send_error(409, str(exc))
+                            return
                         if not deleted:
                             self._send_error(404, f"File `{fid}` not found")
                             return
@@ -2047,6 +2392,8 @@ def attach_batch_routes(
                         file_bytes = content_str.encode("utf-8")
                     rec = mgr.file_store.create_file(file_bytes, filename=filename, purpose=purpose)
                     self._send_json(200, rec.to_openai_dict())
+                except JournalFull as exc:
+                    self._send_error(429, str(exc))
                 except _PayloadTooLargeError as exc:
                     self.close_connection = True
                     self._send_error(413, str(exc))
@@ -2063,6 +2410,8 @@ def attach_batch_routes(
                     job = mgr.create_openai_batch(req)
                     snap = mgr.get_openai_batch_dict(job.batch_id) or job.to_openai_dict()
                     self._send_json(200, snap)
+                except JournalFull as exc:
+                    self._send_error(429, str(exc))
                 except KeyError as exc:
                     self._send_error(404, str(exc.args[0] if exc.args else exc))
                 except ValueError as exc:
@@ -2098,6 +2447,8 @@ def attach_batch_routes(
                         snap,
                         extra_headers={"anthropic-version": anth_ver},
                     )
+                except JournalFull as exc:
+                    send_anthropic_json(self, 429, build_anthropic_error(str(exc), error_type="rate_limit_error"))
                 except AnthropicAPIError as exc:
                     send_anthropic_json(
                         self,

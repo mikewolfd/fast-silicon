@@ -30,8 +30,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -41,6 +44,7 @@ DEFAULT_M4_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 DEFAULT_M5_LOCK_PATH = "/tmp/m5_gpu_validation.lock"
 DEFAULT_LEGACY_QUEUE_ROOT = "/tmp/fast_lab_gpu_queue"
 GPU_LOCK_HELD_PATH_ENV = "FAST_SILICON_GPU_LOCK_HELD_PATH"
+GPU_PROOF_ENV = "FAST_WORKER_GPU_PROOF"
 M4_LOCK_HELD_ENV = "M4_GPU_LOCK_HELD"
 GENERIC_GPU_LOCK_HELD_ENV = "FAST_SILICON_GPU_LOCK_HELD"
 _SAFE_TICKET_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -59,6 +63,70 @@ def canonical_lock_path(lock_path: str | Path) -> str:
     return os.path.realpath(os.path.abspath(os.fspath(lock_path)))
 
 
+def _reservation_offset(job_id: str, node_id: str, pgid: int, lock: os.stat_result) -> int:
+    # The kernel holds a one-byte record lock beyond EOF. There is no writable
+    # payload to forge or replay, and no disk space is allocated at this offset.
+    identity = json.dumps([job_id, node_id, pgid, lock.st_dev, lock.st_ino]).encode()
+    return int.from_bytes(hashlib.sha256(identity).digest()[:8]) >> 2
+
+
+def _record_owner(fd: int, offset: int) -> int | None:
+    """Query the exact one-byte write lock on supported 64-bit Darwin and Linux ABIs."""
+    if struct.calcsize("P") != 8:
+        return None
+    if sys.platform == "darwin":
+        layout = struct.Struct("qqihh")
+        query = layout.pack(offset, 1, 0, fcntl.F_RDLCK, os.SEEK_SET)
+        start, length, pid, mode, _ = layout.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    elif sys.platform == "linux":
+        layout = struct.Struct("hhqqi0q")
+        query = layout.pack(fcntl.F_RDLCK, os.SEEK_SET, offset, 1, 0)
+        mode, _, start, length, pid = layout.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    else:
+        return None
+    return pid if mode == fcntl.F_WRLCK and start == offset and length == 1 else None
+
+
+def verified_gpu_reservation(lock_path: str | Path) -> tuple[str, str] | None:
+    """Identify a busy lock accounted for by this job's live parent worker.
+
+    The job leader starts a new session. Its parent must own the matching
+    record lock, even for gateway grandchildren in the same process group.
+    """
+    env = os.environ
+    proof = env.get(GPU_PROOF_ENV)
+    job, node = env.get("FAST_WORKER_JOB_ID"), env.get("FAST_WORKER_NODE_ID")
+    if not (proof and job and node and env.get(GENERIC_GPU_LOCK_HELD_ENV) == "1"):
+        return None
+    try:
+        path = canonical_lock_path(lock_path)
+        if env.get(GPU_LOCK_HELD_PATH_ENV) != path:
+            return None
+        pgid = os.getpgrp()
+        if pgid <= 1 or os.getsid(0) != pgid:
+            return None
+        offset = _reservation_offset(job, node, pgid, os.stat(path))
+        fd = os.open(proof, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                return None
+            owner = _record_owner(fd, offset)
+        finally:
+            os.close(fd)
+        if not owner or owner <= 1:
+            return None
+        if pgid == os.getpid():
+            parent = os.getppid()
+        else:
+            parent = int(subprocess.check_output(
+                ["/bin/ps", "-p", str(pgid), "-o", "ppid="], stderr=subprocess.DEVNULL, timeout=0.5,
+            ))
+        return (job, node) if owner == parent else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 class LegacyFlockGuard:
     """Thread-safe, idempotent non-blocking guard around a legacy ``flock`` file."""
 
@@ -66,6 +134,7 @@ class LegacyFlockGuard:
         self._raw_path = os.fspath(lock_path)
         self._canonical_path = canonical_lock_path(lock_path)
         self._fd: int | None = None
+        self._proof = None
         self._lock = threading.Lock()
 
     @property
@@ -132,6 +201,37 @@ class LegacyFlockGuard:
             env[M4_LOCK_HELD_ENV] = "1"
         return env
 
+    def prepare_child_proof(self, env: dict[str, str], job_id: str) -> None:
+        """Publish only a private lookup path. The child inherits no lock descriptors."""
+        if env.get("FAST_WORKER_JOB_ID") != job_id or not env.get("FAST_WORKER_NODE_ID"):
+            return
+        with self._lock:
+            try:
+                self._proof = tempfile.NamedTemporaryFile(prefix="fast-worker-gpu-")
+            except OSError:
+                # Proof is optional. Keep running with the GPU flock held.
+                return
+            env[GPU_PROOF_ENV] = self._proof.name
+
+    def bind_child_proof(self, env: dict[str, str], pgid: int) -> None:
+        with self._lock:
+            if self._proof is not None and self._fd is not None:
+                try:
+                    offset = _reservation_offset(
+                        env["FAST_WORKER_JOB_ID"], env["FAST_WORKER_NODE_ID"], pgid, os.fstat(self._fd),
+                    )
+                    fcntl.lockf(self._proof, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+                except OSError:
+                    self._close_proof_locked()
+
+    def _close_proof_locked(self) -> None:
+        if self._proof is not None:
+            try:
+                self._proof.close()
+            except OSError:
+                pass
+            self._proof = None
+
     def release(self) -> None:
         """Idempotently unlock and close the lock file descriptor."""
         with self._lock:
@@ -139,6 +239,7 @@ class LegacyFlockGuard:
             if fd is None:
                 return
             self._fd = None
+            self._close_proof_locked()
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
@@ -645,6 +746,7 @@ __all__ = [
     "DEFAULT_M5_LOCK_PATH",
     "GENERIC_GPU_LOCK_HELD_ENV",
     "GPU_LOCK_HELD_PATH_ENV",
+    "GPU_PROOF_ENV",
     "LegacyFlockGuard",
     "LegacyLockBusyError",
     "LegacyQueueTicketBridge",
@@ -655,4 +757,5 @@ __all__ = [
     "inspect_external_flock_holder",
     "is_lock_busy",
     "legacy_queue_dir_for_lock",
+    "verified_gpu_reservation",
 ]

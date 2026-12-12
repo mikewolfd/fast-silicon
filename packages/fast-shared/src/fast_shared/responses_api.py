@@ -89,12 +89,19 @@ class ResponseStore:
         self._ttl_sec = max(1.0, float(ttl_sec))
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
+        self._forget: dict[str, Callable[[str], None]] = {}
         self._entries: OrderedDict[str, StoredResponseEntry] = OrderedDict()
+
+    def _remove_locked(self, key: str) -> bool:
+        if key in self._forget:
+            self._forget[key](key)
+            del self._forget[key]
+        return self._entries.pop(key, None) is not None
 
     def _evict_expired_locked(self, now: float) -> None:
         stale = [k for k, v in self._entries.items() if (now - v.stored_at_mono) > self._ttl_sec]
         for k in stale:
-            self._entries.pop(k, None)
+            self._remove_locked(k)
 
     def put(
         self,
@@ -104,20 +111,29 @@ class ResponseStore:
         conversation_messages: list[dict[str, Any]],
         model: str,
         conversation_root_id: str | None = None,
+        stored_at: float | None = None,
+        forget: Callable[[str], None] | None = None,
     ) -> None:
         now = self._clock()
         with self._lock:
             self._evict_expired_locked(now)
+            age = max(0.0, time.time() - stored_at) if stored_at is not None else 0.0
+            if age > self._ttl_sec:
+                if forget is not None:
+                    forget(response_id)
+                return
+            if forget is not None:
+                self._forget[response_id] = forget
             self._entries[response_id] = StoredResponseEntry(
                 response=dict(response),
                 conversation_messages=[dict(m) for m in conversation_messages],
                 model=str(model),
-                stored_at_mono=now,
+                stored_at_mono=now - age,
                 conversation_root_id=str(conversation_root_id or response_id),
             )
             self._entries.move_to_end(response_id)
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                self._remove_locked(next(iter(self._entries)))
 
     def get(self, response_id: str) -> StoredResponseEntry | None:
         now = self._clock()
@@ -133,7 +149,7 @@ class ResponseStore:
         now = self._clock()
         with self._lock:
             self._evict_expired_locked(now)
-            return self._entries.pop(response_id, None) is not None
+            return self._remove_locked(response_id)
 
     def __len__(self) -> int:
         with self._lock:

@@ -3,11 +3,12 @@ VENV ?= .venv
 PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
+GATEWAY_WORKER_TEST := packages/fast-shared/tests/test_gateway_worker_live_hw.py
 SHARED_NO_MLX_TESTS := packages/fast-shared/tests/test_reapo_suites_cpu.py \
 	packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
 	packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py
 
-.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
+.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw test-gateway-worker bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -157,6 +158,11 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_loomkv_prefix_disk_cpu.py \
 		packages/fast-shared/tests/test_openai_server_upgrades_cpu.py \
 		packages/fast-shared/tests/test_unified_gateway_and_protocols_cpu.py \
+		packages/fast-shared/tests/test_batch_journal_cpu.py \
+		packages/fast-shared/tests/test_batch_recovery_cpu.py \
+		packages/fast-shared/tests/test_batch_worker_cpu.py \
+		packages/fast-shared/tests/test_batch_bind_cpu.py \
+		packages/fast-shared/tests/test_gateway_reservation_cpu.py \
 		packages/fast-shared/tests/test_prefix_disk_cpu.py \
 		packages/fast-shared/tests/test_prefix_pinning_cpu.py \
 		packages/fast-shared/tests/test_rolling_prefix_and_radixflow_cpu.py \
@@ -408,9 +414,13 @@ test-cpu: hw-check
 test-cpu-pausable:
 	$(PYTHON) -m fast_worker.cli run --profile cpu --pausable --est-sec 900 --timeout-sec 2400 --label "test-cpu" -- $(MAKE) test-cpu
 
+# This client submits its own GPU jobs. Keep it outside the test-hw reservation.
+test-gateway-worker:
+	FAST_GATEWAY_WORKER_LIVE=1 $(PYTHON) -m pytest -vs $(GATEWAY_WORKER_TEST)
+
 test-hw: hw-check
 	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS)
-	$(PYTHON) -m pytest -v packages/fast-shared/tests $(addprefix --ignore=,$(SHARED_NO_MLX_TESTS))
+	$(PYTHON) -m pytest -v packages/fast-shared/tests $(addprefix --ignore=,$(SHARED_NO_MLX_TESTS) $(GATEWAY_WORKER_TEST))
 	@for pkg in fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \

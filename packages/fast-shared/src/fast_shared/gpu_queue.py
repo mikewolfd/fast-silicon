@@ -293,11 +293,16 @@ def _is_ticket_live(ticket: QueueTicket) -> bool:
         return False
 
 
+def acquire_exclusive_fd(fd: int) -> None:
+    """Take a nonblocking exclusive lock until the caller closes the descriptor."""
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def is_legacy_lock_busy(path: str | Path) -> bool:
     """Probe an existing lock without creating or changing the file."""
     with open(path, "rb") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_exclusive_fd(lock.fileno())
         except BlockingIOError:
             return True
         return False  # Closing the descriptor releases the probe lock.
@@ -548,7 +553,7 @@ def gpu_queue_lock(
                 if rank == 0 and not running:
                     cand_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
                     try:
-                        fcntl.flock(cand_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquire_exclusive_fd(cand_fd)
                         gpu_fd = cand_fd
                         acquired = True
                         ticket = QueueTicket(

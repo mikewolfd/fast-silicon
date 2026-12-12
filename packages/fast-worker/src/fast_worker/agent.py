@@ -1044,6 +1044,18 @@ class _ActiveJob:
     midrun_contender_categories: set[str] = field(default_factory=set)
     contended_midrun: bool = False
 
+    def child_env(self, node_id: str) -> dict[str, str]:
+        """The current claim supplies worker identity even if the caller sets these keys."""
+        return {
+            **self.job.env,
+            "FAST_WORKER_JOB_ID": self.job.job_id,
+            "FAST_WORKER_NODE_ID": node_id,
+            "FAST_WORKER_FENCING_TOKEN": str(self.fencing_token),
+            # A release before launch restores attempts and advances the fence.
+            # A requeue after launch also retains the preemption record.
+            "FAST_WORKER_FIRST_ATTEMPT": "1" if self.job.attempts == 1 and not self.job.preempted_by else "0",
+        }
+
 
 class _LocalLogShipper:
     """Tails a local job log file and ships byte chunks to the coordinator."""
@@ -3971,11 +3983,7 @@ class WorkerAgent:
                     GPU_LOCK_HELD_PATH_ENV,
                 ):
                     pf_base_env.pop(_stale_lock_key, None)
-                pf_spec_env = {
-                    **job.env,
-                    "FAST_WORKER_JOB_ID": job.job_id,
-                    "FAST_WORKER_NODE_ID": self._node_id,
-                }
+                pf_spec_env = entry.child_env(self._node_id)
                 if job.sync_mode == "bundle" and job.python_mode != "none" and workdir is not None:
                     from .sync import resolve_bundle_execution
 
@@ -4309,12 +4317,8 @@ class WorkerAgent:
                 dvfs_prewarm_hint=bool(job.dvfs_prewarm_hint),
                 safe_wired_limit_bytes=safe_wired_bytes,
             )
-            exec_env = {
-                **job.env,
-                "FAST_WORKER_JOB_ID": job.job_id,
-                "FAST_WORKER_NODE_ID": self._node_id,
-                "FAST_WORKER_PREEMPT_EXIT_CODE": str(PREEMPT_REQUEUE_EXIT_CODE),
-            }
+            exec_env = entry.child_env(self._node_id)
+            exec_env["FAST_WORKER_PREEMPT_EXIT_CODE"] = str(PREEMPT_REQUEUE_EXIT_CODE)
             if job.preemptible:
                 exec_env["FAST_WORKER_PREEMPTIBLE"] = "1"
             if job.owner:

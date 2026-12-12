@@ -3937,6 +3937,19 @@ def make_unified_handler(
             model_aliases=aliases,
             response_store=resp_store,
         )
+    if enable_ollama and (chat_map or emb_map):
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(
+            handler,
+            chat_engines=chat_map,
+            embedding_engines=emb_map,
+            default_chat_model=default_chat_model,
+            default_embedding_model=default_embedding_model,
+            model_aliases=aliases,
+            model_metadata=model_metadata,
+        )
+    # Attach batches last. Opening a journal can immediately resume pending jobs.
     if enable_batches and (chat_map or emb_map):
         from .batch_api import attach_batch_routes
 
@@ -3951,18 +3964,6 @@ def make_unified_handler(
             storage_dir=batch_storage_dir,
             fast_worker_executor=fast_worker_executor,
             model_batch_targets=model_batch_targets,
-        )
-    if enable_ollama and (chat_map or emb_map):
-        from .ollama_api import attach_ollama_routes
-
-        handler = attach_ollama_routes(
-            handler,
-            chat_engines=chat_map,
-            embedding_engines=emb_map,
-            default_chat_model=default_chat_model,
-            default_embedding_model=default_embedding_model,
-            model_aliases=aliases,
-            model_metadata=model_metadata,
         )
     return handler
 
@@ -4008,31 +4009,38 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                     prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                     model_subdir=mid,
                 )
-        handler_cls = make_unified_handler(
-            embedding_engines=self.embedding_engines,
-            chat_engines=self.chat_engines,
-            default_embedding_model=default_embedding_model,
-            default_chat_model=default_chat_model,
-            max_body_bytes=max_body_bytes,
-            enable_anthropic=enable_anthropic,
-            enable_responses=enable_responses,
-            enable_batches=enable_batches,
-            enable_ollama=enable_ollama,
-            model_aliases=model_aliases,
-            model_metadata=model_metadata,
-            batch_storage_dir=batch_storage_dir,
-            fast_worker_executor=fast_worker_executor,
-            model_batch_targets=model_batch_targets,
-            cors_allowed_origins=cors_allowed_origins,
-            include_agx_telemetry=include_agx_telemetry,
-        )
+        # Bind before opening the batch journal. No requests are served until start().
         super().__init__(
-            handler_cls,
+            JsonHTTPHandler,
             host=host,
             port=port,
             mlx_cache_limit_mb=mlx_cache_limit_mb,
             use_wired_limit=use_wired_limit,
         )
+        try:
+            handler_cls = make_unified_handler(
+                embedding_engines=self.embedding_engines,
+                chat_engines=self.chat_engines,
+                default_embedding_model=default_embedding_model,
+                default_chat_model=default_chat_model,
+                max_body_bytes=max_body_bytes,
+                enable_anthropic=enable_anthropic,
+                enable_responses=enable_responses,
+                enable_batches=enable_batches,
+                enable_ollama=enable_ollama,
+                model_aliases=model_aliases,
+                model_metadata=model_metadata,
+                batch_storage_dir=batch_storage_dir,
+                fast_worker_executor=fast_worker_executor,
+                model_batch_targets=model_batch_targets,
+                cors_allowed_origins=cors_allowed_origins,
+                include_agx_telemetry=include_agx_telemetry,
+            )
+            self.httpd.RequestHandlerClass = handler_cls
+            self._lifecycle_evict = handler_cls._supports_lifecycle_evict
+        except BaseException:
+            self.httpd.server_close()
+            raise
 
 
 __all__ = [

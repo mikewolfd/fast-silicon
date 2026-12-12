@@ -24,13 +24,13 @@ import os
 from pathlib import Path
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 import uuid
 
+from fast_shared.batch_worker import WorkerRecovery, child_identity, run_recoverable
 from fast_shared.idle_evict import (
     CapacityExhaustedError,
     SubprocessGenerationBatchResult,
@@ -185,16 +185,10 @@ class FastWorkerQuiescenceGuard:
             return None
         return None
 
-    def _inspect_status_busy(self, status_dict: Mapping[str, Any]) -> str | None:
-        nodes = status_dict.get("nodes") or []
-        for node in nodes:
-            if not isinstance(node, Mapping):
-                continue
-            tel = node.get("telemetry")
-            if isinstance(tel, Mapping):
-                bstate = str(tel.get("burden_state") or "").strip().lower()
-                if bstate in _STRICT_BURDEN_STATES:
-                    return f"node {node.get('node_id', 'local')} in {bstate}"
+    def _inspect_status_busy(
+        self, status_dict: Mapping[str, Any], own: tuple[str, str] | None = None,
+    ) -> str | None:
+        own_strict_running = False
         jobs = status_dict.get("jobs") or []
         for job in jobs:
             if not isinstance(job, Mapping):
@@ -206,10 +200,29 @@ class FastWorkerQuiescenceGuard:
             quiesce = str(spec.get("quiesce") or "").strip().lower()
             wclass = str(spec.get("workload_class") or "").strip().lower()
             queue_name = str(spec.get("queue") or "").strip().lower()
-            if quiesce == "strict" or wclass == "exclusive_bench":
+            strict = quiesce == "strict" or wclass == "exclusive_bench"
+            if own is not None and own == (job.get("job_id"), job.get("node_id")):
+                own_strict_running = strict and jstate == "RUNNING"
+                continue
+            if strict:
                 return f"active strict fast-worker job {job.get('job_id', '?')}"
             if self.block_on_any_gpu_job and queue_name == "gpu":
                 return f"active fast-worker GPU job {job.get('job_id', '?')}"
+        nodes = status_dict.get("nodes") or []
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            if own is not None and own[1] == node.get("node_id"):
+                # Claim clears the coordinator reservation, but the agent keeps
+                # reporting reserving_strict until the benchmark finishes.
+                reserved = node.get("reserved_strict_job_id", "")
+                if reserved == own[0] or (reserved is None and own_strict_running):
+                    continue
+            tel = node.get("telemetry")
+            if isinstance(tel, Mapping):
+                bstate = str(tel.get("burden_state") or "").strip().lower()
+                if bstate in _STRICT_BURDEN_STATES:
+                    return f"node {node.get('node_id', 'local')} in {bstate}"
         return None
 
     def check_busy(self, *, bypass_cache: bool = False) -> tuple[bool, str | None]:
@@ -220,31 +233,35 @@ class FastWorkerQuiescenceGuard:
             if not bypass_cache and self.cache_ttl_sec > 0.0 and (now - self._last_check_mono) < self.cache_ttl_sec:
                 return self._last_result
 
-        reason: str | None = None
         st = self._read_cluster_status()
-        has_managed_non_strict_gpu = False
-        if isinstance(st, Mapping):
-            reason = self._inspect_status_busy(st)
-            if reason is None:
-                for job in st.get("jobs") or []:
-                    if not isinstance(job, Mapping):
-                        continue
-                    jstate = str(job.get("state") or "").strip().upper()
-                    spec = job.get("spec") if isinstance(job.get("spec"), Mapping) else {}
-                    if jstate in ("RUNNING", "QUIESCING", "CLAIMED") and str(spec.get("queue") or "").lower() == "gpu":
-                        has_managed_non_strict_gpu = True
-                        break
+        own = None
+        lock_name = None
+        if self.check_legacy_gpu_flock:
+            # A managed job anywhere in the cluster cannot account for a local
+            # flock. Verify each busy path separately, including a second GPU.
+            for path in self.gpu_lock_paths:
+                lock_name = probe_legacy_gpu_flock_busy((path,))
+                if lock_name is None:
+                    continue
+                if self.block_on_any_gpu_job:
+                    break
+                try:
+                    from fast_worker.legacy_lock import verified_gpu_reservation
+                except ImportError:  # Optional or older worker package.
+                    break
+                own = verified_gpu_reservation(path)
+                if own is None:
+                    break
+                lock_name = None
 
-        # Legacy GPU flock is held by all fast-worker GPU jobs too; only block on it when
-        # `block_on_any_gpu_job=True` OR no non-strict managed fast-worker GPU job accounts for it.
-        if reason is None and self.check_legacy_gpu_flock and (self.block_on_any_gpu_job or not has_managed_non_strict_gpu):
-            lock_name = probe_legacy_gpu_flock_busy(self.gpu_lock_paths)
-            if lock_name is not None:
-                reason = f"GPU lock held ({lock_name})"
+        reason = self._inspect_status_busy(st, own) if isinstance(st, Mapping) else None
+        if reason is None and lock_name is not None:
+            reason = f"GPU lock held ({lock_name})"
 
         result = (reason is not None, reason)
         with self._lock:
-            self._last_check_mono = time.monotonic()
+            # Do not reuse permission after the worker releases its proof.
+            self._last_check_mono = time.monotonic() if own is None else -1e9
             self._last_result = result
         return result
 
@@ -328,6 +345,18 @@ class FastWorkerBatchExecutor:
         self._is_remote_override = is_remote_override
         self.before_local_submit_hook = before_local_submit_hook
 
+    def destination(self) -> tuple[str, bool]:
+        """Identify the requested coordinator without contacting it or starting a daemon."""
+        if self.mode == "local":
+            return "", False
+        if self._client_override is not None:
+            url = str(self._client_override.base_url).rstrip("/")
+            if self._is_remote_override is not None:
+                return url, bool(self._is_remote_override)
+        else:
+            url = (self.coordinator_url or os.environ.get("FAST_WORKER_URL") or "").strip().rstrip("/")
+        return url, bool(url and not _is_loopback_url(url))
+
     def resolve_client(self) -> tuple[Any | None, bool]:
         """Return `(client, is_remote)` or `(None, False)` when local execution should be used."""
         if self.mode == "local":
@@ -367,91 +396,44 @@ class FastWorkerBatchExecutor:
         archive_bytes = buf.getvalue()
         return archive_bytes, hashlib.sha256(archive_bytes).hexdigest()
 
-    def run_chunk(
-        self,
-        *,
-        batch_id: str,
-        model_id: str,
-        target: BatchChunkTarget,
-        chunk_payload: Mapping[str, Any],
-        work_dir: Path,
-        cancel_event: threading.Event,
-        on_job_submitted: Callable[[str], None] | None = None,
-    ) -> dict[str, Any]:
-        """Submit one batch chunk to `fast-worker`, wait with cancel propagation, and return parsed output."""
-        client, is_remote = self.resolve_client()
-        if client is None:
-            raise RuntimeError("fast-worker coordinator unavailable")
+    def _pin_local_node(self, client: Any, require: dict[str, Any]) -> bool:
+        # Local chunk files can only be opened by the gateway's own node.
+        from fast_worker.client import read_daemon_info, resolve_state_dir
 
+        info = read_daemon_info(resolve_state_dir(self.state_dir)) or {}
+        node_id = info.get("node_id")
+        if (
+            node_id
+            and info.get("instance_id")
+            and info["instance_id"] == client.health().get("instance_id")
+            and require.get("node_id", node_id) == node_id
+        ):
+            require["node_id"] = node_id
+            return True
+        return False
+
+    def _chunk_spec(
+        self, batch_id: str, model_id: str, target: BatchChunkTarget,
+        require: dict[str, Any], bundle_id: str | None,
+        local_in_path: Path | None, local_out_path: Path | None,
+        **options: Any,
+    ) -> Any:
         from fast_worker.models import JobSpec
 
-        chunk_token = uuid.uuid4().hex[:12]
-        local_in_path: Path | None = None
-        local_out_path: Path | None = None
-        bundle_id: str | None = None
-
-        require = dict(target.require or {})
-        if not is_remote:
-            # Local chunk files can only be opened by the gateway's own node.
-            from fast_worker.client import read_daemon_info, resolve_state_dir
-
-            info = read_daemon_info(resolve_state_dir(self.state_dir)) or {}
-            node_id = info.get("node_id")
-            if (
-                node_id
-                and info.get("instance_id")
-                and info["instance_id"] == client.health().get("instance_id")
-                and require.get("node_id", node_id) == node_id
-            ):
-                require["node_id"] = node_id
-            else:
-                is_remote = True  # Transfer the input and output via the coordinator.
-
-        if is_remote:
-            archive_bytes, sha = self._build_chunk_bundle_bytes(chunk_payload)
-            up = client.upload_bundle(archive_bytes, sha256=sha)
-            bundle_id = str(up["bundle_id"])
-            cmd = [
-                self.remote_python_executable,
-                "-m",
-                "fast_shared.worker_bridge",
-                "--run-batch-chunk",
-                "--input",
-                "chunk_in.json",
-                "--output",
-                "chunk_out.json",
-            ]
-            sync_mode = "bundle"
-            artifacts = ["chunk_out.json"]
-        else:
-            if self.before_local_submit_hook is not None:
-                self.before_local_submit_hook(model_id, float(target.approx_ram_gb))
-            work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            local_in_path = work_dir / f"fw_chunk_in_{chunk_token}.json"
-            local_out_path = work_dir / f"fw_chunk_out_{chunk_token}.json"
-            fd = os.open(str(local_in_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(json.dumps(_json_safe(chunk_payload), ensure_ascii=False).encode("utf-8"))
-            cmd = [
-                self.python_executable,
-                "-m",
-                "fast_shared.worker_bridge",
-                "--run-batch-chunk",
-                "--input",
-                str(local_in_path),
-                "--output",
-                str(local_out_path),
-            ]
-            sync_mode = "none"
-            artifacts = []
-
+        remote = bundle_id is not None
+        cmd = [
+            self.remote_python_executable if remote else self.python_executable,
+            "-m", "fast_shared.worker_bridge", "--run-batch-chunk",
+            "--input", "chunk_in.json" if remote else str(local_in_path),
+            "--output", "chunk_out.json" if remote else str(local_out_path),
+        ]
         overrides: dict[str, Any] = {
             "label": f"batch:{batch_id}:{model_id}",
             "tags": ["full-silicon-batch", model_id],
             "mem_gb": max(1.0, float(target.approx_ram_gb)),
             "timeout_sec": float(self.job_timeout_sec),
-            "sync_mode": sync_mode,
-            "artifacts": artifacts,
+            "sync_mode": "bundle" if remote else "none",
+            "artifacts": ["chunk_out.json"] if remote else [],
             "artifact_sync_mode": "http",
         }
         if bundle_id is not None:
@@ -462,8 +444,58 @@ class FastWorkerBatchExecutor:
             # Avoid evicting the server while running its own batch job unless strict bench demands it
             overrides["quiesce"] = "none"
 
+        overrides.update(options)
+        return JobSpec.from_profile(target.profile, cmd, **overrides)
+
+    def run_chunk(
+        self,
+        *,
+        batch_id: str,
+        model_id: str,
+        target: BatchChunkTarget,
+        chunk_payload: Mapping[str, Any],
+        work_dir: Path,
+        cancel_event: threading.Event,
+        on_job_submitted: Callable[[str], None] | None = None,
+        recovery: WorkerRecovery | None = None,
+    ) -> dict[str, Any]:
+        """Submit one batch chunk to `fast-worker`, wait with cancel propagation, and return parsed output."""
+        if recovery is not None:
+            return run_recoverable(
+                self, recovery, batch_id, model_id, target, chunk_payload, work_dir,
+                cancel_event, on_job_submitted,
+            )
+        client, is_remote = self.resolve_client()
+        if client is None:
+            raise RuntimeError("fast-worker coordinator unavailable")
+
+        chunk_token = uuid.uuid4().hex[:12]
+        local_in_path: Path | None = None
+        local_out_path: Path | None = None
+        bundle_id: str | None = None
+
+        require = dict(target.require or {})
+        if not is_remote:
+            is_remote = not self._pin_local_node(client, require)
+
+        if is_remote:
+            archive_bytes, sha = self._build_chunk_bundle_bytes(chunk_payload)
+            up = client.upload_bundle(archive_bytes, sha256=sha)
+            bundle_id = str(up["bundle_id"])
+        else:
+            if self.before_local_submit_hook is not None:
+                self.before_local_submit_hook(model_id, float(target.approx_ram_gb))
+            work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            local_in_path = work_dir / f"fw_chunk_in_{chunk_token}.json"
+            local_out_path = work_dir / f"fw_chunk_out_{chunk_token}.json"
+            fd = os.open(str(local_in_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(json.dumps(_json_safe(chunk_payload), ensure_ascii=False).encode("utf-8"))
+
         try:
-            spec = JobSpec.from_profile(target.profile, cmd, **overrides)
+            spec = self._chunk_spec(
+                batch_id, model_id, target, require, bundle_id, local_in_path, local_out_path,
+            )
             rec = client.submit_job(spec)
             fw_job_id = str(rec.job_id)
             if on_job_submitted is not None:
@@ -531,7 +563,10 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path) -> int:
     factory_kwargs = dict(payload.get("factory_kwargs") or {})
     model_name = payload.get("model_name")
 
+    identity = child_identity(payload, input_path)
     factory = _import_factory(factory_spec)
+    if identity is not None and time.time() >= identity["deadline"]:
+        raise TimeoutError("batch expired before model load")
     engine = factory(**factory_kwargs)
     try:
         if kind == "embeddings":
@@ -584,11 +619,16 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path) -> int:
             except Exception:
                 pass
 
+    if identity is not None:
+        out_obj["_worker"] = identity
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + f".{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(json.dumps(_json_safe(out_obj), ensure_ascii=False).encode("utf-8"))
+        if identity is not None:
+            f.flush()
+            os.fsync(f.fileno())
     os.replace(tmp_path, output_path)
     return 0
 
