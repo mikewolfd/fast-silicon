@@ -918,11 +918,8 @@ class BatchManager:
             self._run_openai_responses_batch(job, items, results_by_idx)
 
         with self._lock:
-            if job.cancel_event.is_set() and (len(results_by_idx) < len(items) or job.status == "cancelling"):
-                job.status = "cancelled"
-                job.cancelled_at = int(time.time())
-                # Still persist any already-completed lines for inspection.
-            else:
+            # Keep a cancelled request in "cancelling" until its files are readable.
+            if not job.cancel_event.is_set():
                 job.status = "finalizing"
                 job.finalizing_at = int(time.time())
 
@@ -959,9 +956,9 @@ class BatchManager:
         with self._lock:
             job.output_file_id = out_fid
             job.error_file_id = err_fid
-            if job.status in ("cancelled", "cancelling") or (job.cancel_event.is_set() and len(results_by_idx) < len(items)):
+            if job.cancel_event.is_set():
                 job.status = "cancelled"
-                job.cancelled_at = job.cancelled_at or int(time.time())
+                job.cancelled_at = int(time.time())
             else:
                 job.status = "completed"
                 job.completed_at = int(time.time())

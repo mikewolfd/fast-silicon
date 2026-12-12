@@ -844,6 +844,8 @@ def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> Non
             )
         )
         assert done_batch["status"] == "completed"
+        st, _, raw = _http_call(srv.host, srv.port, "POST", f"/batches/{batch_id}/cancel")
+        assert st == 200 and json.loads(raw)["status"] == "completed"
         assert done_batch["request_counts"] == {"total": 7, "completed": 6, "failed": 1}
         assert done_batch["output_file_id"] is not None
         assert done_batch["error_file_id"] is not None
@@ -990,6 +992,8 @@ def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> Non
                 else None
             )
         )
+        st, _, raw = _http_call(srv.host, srv.port, "POST", f"/messages/batches/{abid}/cancel")
+        assert st == 200 and json.loads(raw)["processing_status"] == "ended"
         assert done_ab["request_counts"]["succeeded"] == 4
         assert done_ab["request_counts"]["errored"] == 0
         assert done_ab["results_url"].endswith(f"/v1/messages/batches/{abid}/results")
@@ -1851,3 +1855,109 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
     )
     res_sub = _sp.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
     assert res_sub.returncode == 0, f"Zero-MLX parent invariant failed: {res_sub.stderr}"
+
+
+@pytest.mark.parametrize("anthropic", [False, True], ids=["openai", "anthropic"])
+def test_cancel_batch_during_generation(anthropic: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    second_chunk = threading.Event()
+    finish_chunk = threading.Event()
+    publishing_output = threading.Event()
+    finish_output = threading.Event()
+
+    class PausedEngine(_RecordingChatEngine):
+        def generate_batch(self, prompts: list[Any], **kw: Any) -> _MockBatchResult:
+            if kw["max_tokens"] == 2:
+                second_chunk.set()
+                assert finish_chunk.wait(timeout=10)
+            return super().generate_batch(prompts, **kw)
+
+    engine = PausedEngine(model_name="gemma4")
+    with UnifiedOpenAIServer(chat_engines={"gemma4": OpenAIChatAdapter(engine, model_name="gemma4")},
+                             embedding_engines={}, port=0, mlx_cache_limit_mb=None,
+                             use_wired_limit=False, include_agx_telemetry=False) as srv:
+        def call(method: str, path: str, body: dict | None = None, status: int = 200) -> Any:
+            code, _, raw = _http_call(srv.host, srv.port, method, path, json_body=body)
+            assert code == status, (method, path, raw)
+            return json.loads(raw)
+
+        prefix = "/messages/batches" if anthropic else "/batches"
+        field = "processing_status" if anthropic else "status"
+        terminal = "ended" if anthropic else "cancelled"
+        items = [{"custom_id": f"row-{n}", "params": {"model": "gemma4", "messages": [
+            {"role": "user", "content": "hello"}], "max_tokens": n}} for n in (1, 2, 3)]
+        assert call("POST", prefix + "/missing/cancel", status=404)["error"]
+        if anthropic:
+            batch = call("POST", prefix, {"requests": items})
+        else:
+            store = srv.httpd.RequestHandlerClass._batch_manager.file_store
+            create_file = store.create_file
+
+            def hold_output(content: bytes, *, filename: str, purpose: str) -> Any:
+                if purpose == "batch_output":
+                    publishing_output.set()
+                    assert finish_output.wait(timeout=10)
+                return create_file(content, filename=filename, purpose=purpose)
+
+            monkeypatch.setattr(store, "create_file", hold_output)
+            endpoint = "/v1/chat/completions"
+            content = "".join(json.dumps({"custom_id": item["custom_id"], "method": "POST",
+                                          "url": endpoint, "body": item["params"]}) + "\n" for item in items)
+            fid = call("POST", "/files", {"content": content})["id"]
+            assert call("GET", f"/files/{fid}")["bytes"] == len(content)
+            assert fid in {f["id"] for f in call("GET", "/files")["data"]}
+            batch = call("POST", prefix, {"input_file_id": fid, "endpoint": endpoint, "completion_window": "24h"})
+        path = prefix + "/" + batch["id"]
+        try:
+            assert second_chunk.wait(timeout=10)
+            assert batch["id"] in {b["id"] for b in call("GET", prefix)["data"]}
+            if anthropic:
+                assert call("GET", path + "/results", status=409)["error"]
+            cancel = call("POST", "/v1" + path + "/cancel")
+            assert cancel[field] == ("canceling" if anthropic else "cancelling")
+            finish_chunk.set()
+            if not anthropic:
+                assert publishing_output.wait(timeout=10)
+                assert call("GET", path)[field] == "cancelling"
+        finally:
+            finish_chunk.set()
+            finish_output.set()
+        _poll_until(lambda: True if call("GET", path)[field] == terminal else None)
+        done = call("POST", path + "/cancel")
+        assert done[field] == terminal
+        if anthropic:
+            code, _, data = _http_call(srv.host, srv.port, "GET", path + "/results")
+            assert code == 200
+            rows = _parse_ndjson(data)
+            assert [(r["custom_id"], r["result"]["type"]) for r in rows] == [
+                ("row-1", "succeeded"), ("row-2", "succeeded"), ("row-3", "canceled")]
+            assert done["request_counts"]["canceled"] == 1
+            assert call("DELETE", path)["type"] == "message_batch_deleted"
+        else:
+            assert done["request_counts"] == {"total": 3, "completed": 2, "failed": 0}
+            code, _, data = _http_call(srv.host, srv.port, "GET", f"/files/{done['output_file_id']}/content")
+            assert code == 200 and [r["custom_id"] for r in _parse_ndjson(data)] == ["row-1", "row-2"]
+            assert call("DELETE", f"/files/{fid}")["deleted"]
+
+
+def test_unversioned_gateway_inference_routes() -> None:
+    engine = _RecordingChatEngine(model_name="gemma4")
+    with UnifiedOpenAIServer(chat_engines={"gemma4": OpenAIChatAdapter(engine, model_name="gemma4")},
+                             embedding_engines={"bge": _RecordingEmbeddingEngine(model_name="bge")},
+                             port=0, mlx_cache_limit_mb=None, use_wired_limit=False,
+                             include_agx_telemetry=False) as srv:
+        def call(method: str, path: str, body: dict | None = None) -> Any:
+            code, _, raw = _http_call(srv.host, srv.port, method, path, json_body=body)
+            assert code == 200, (path, raw)
+            return json.loads(raw)
+
+        chat = {"model": "gemma4", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8}
+        assert call("GET", "/v1/health")["status"] == "ok"
+        assert call("POST", "/chat/completions", chat)["choices"][0]["message"]["content"] == "reply:hello"
+        assert call("POST", "/completions", {"model": "gemma4", "prompt": "hello"})["choices"][0]["text"]
+        assert call("POST", "/embeddings", {"model": "bge", "input": "hello"})["data"][0]["embedding"]
+        assert call("POST", "/messages/count_tokens", chat)["input_tokens"] > 0
+        assert call("POST", "/messages", chat)["content"][0]["text"] == "reply:hello"
+        rid = call("POST", "/responses", {"model": "gemma4", "input": "hello"})["id"]
+        assert call("GET", f"/responses/{rid}")["id"] == rid
+        assert call("DELETE", f"/responses/{rid}")["deleted"]
+        assert call("DELETE", "/sessions/alias-session")["session_id"] == "alias-session"
