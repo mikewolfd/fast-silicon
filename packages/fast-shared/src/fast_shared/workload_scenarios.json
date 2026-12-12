@@ -1,0 +1,25 @@
+{
+  "question-answering": {},
+  "original-writing": {
+    "gemma4 generate": ["--no-speculative"]
+  },
+  "verbatim-transcription": {
+    "fast-ocr run": ["--format=text", "--no-strip-headers-footers"]
+  },
+  "layout-conversion": {
+    "fast-ocr run": ["--format=markdown"]
+  },
+  "structured-extraction": {},
+  "template-completion": {},
+  "editing-revision": {
+    "gemma4 generate": ["--speculative-mode=suffix"]
+  },
+  "summarization-rewriting-translation": {},
+  "comparison-reconciliation": {},
+  "classification-search-ranking": {},
+  "calculation-reasoning": {},
+  "visual-interpretation": {},
+  "code-queries-tool-calls": {},
+  "verification-repair": {},
+  "multi-turn": {}
+}

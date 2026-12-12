@@ -6,7 +6,6 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
-import math
 from pathlib import Path
 import time
 from typing import Any, Literal
@@ -14,6 +13,7 @@ from typing import Any, Literal
 import mlx.core as mx
 import numpy as np
 
+from fast_shared._codec_trace import engine_trace
 from fast_shared.gdn_kernels import normalize_gdn_state_mode
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 from fast_shared.prefix_tree import (
@@ -26,6 +26,7 @@ from fast_shared.prefix_tree import (
 )
 
 from ._head import _logit_tile
+from ._slots import maximum_slots
 from .chat import THINK_C, THINK_O, Qwen4ChatEncoder
 from .engine import (
     FastQwen4Engine,
@@ -246,17 +247,13 @@ def _max_b_slots(
     *,
     resident_weight_gib: float | None = None,
 ) -> int:
-    if host_gib >= 36.0:
-        return 8
-    if (
-        resident_weight_gib is not None
+    compact = (
+        host_gib < 36.0
         and not isinstance(resident_weight_gib, bool)
         and isinstance(resident_weight_gib, (int, float, np.number))
-    ):
-        w_gib = float(resident_weight_gib)
-        if math.isfinite(w_gib) and 0.0 < w_gib <= _COMPACT_24G_MAX_WEIGHT_GIB:
-            return 6
-    return 4
+        and 0.0 < float(resident_weight_gib) <= _COMPACT_24G_MAX_WEIGHT_GIB
+    )
+    return maximum_slots(host_gib, compact=compact)
 
 
 def _resolve_max_b_slots(
@@ -1545,6 +1542,21 @@ class FastQwen4RollingEngine:
         )
         model = self.engine.model
         eff_b_slots = min(self.b_slots, n_docs)
+        trace = engine_trace(self.engine)
+        gov = getattr(self.engine, "_memory_governor", None)
+        if trace is not None and gov is None:
+            trace.error("governor_unavailable")
+        elif trace is not None and eff_b_slots >= 1:
+            try:
+                # Observe the admission limit without changing process-wide MLX settings.
+                decision = gov.adapt(eff_b_slots, base_cache_limit_mb=256, apply_mlx=False)
+                admitted = decision.b_slots
+                if isinstance(admitted, int) and not isinstance(admitted, bool) and 1 <= admitted <= eff_b_slots:
+                    eff_b_slots = admitted
+                else:
+                    trace.error("invalid_governor_slots")
+            except Exception as exc:
+                trace.error(f"governor_failed:{type(exc).__name__}")
         resolve_idx = getattr(self.engine, "resolve_indexer_mode", None)
         if callable(resolve_idx):
             eff_idx_mode = resolve_idx(pass_capacity, b_slots=eff_b_slots)
@@ -1680,6 +1692,16 @@ class FastQwen4RollingEngine:
                     getattr(self.engine, "indexer_transient_bf16_prefill", True)
                 )
                 and eff_b_slots == 1,
+            )
+        if trace is not None:
+            trace.admit(
+                cache,
+                requested=trace.requested_slots or self.b_slots,
+                configured=self.b_slots,
+                admitted=eff_b_slots,
+                capacity=pass_capacity,
+                gdn=self.gdn_state_mode,
+                stage=phase,
             )
         if shared_qsa_snaps is not None:
             for li, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):
@@ -1872,6 +1894,8 @@ class FastQwen4RollingEngine:
                         )
 
                     if to_prefill:
+                        if trace is not None:
+                            trace.phase = "prefill"
                         self._prefill_window(
                             to_prefill,
                             orig_prompts,
@@ -1886,6 +1910,9 @@ class FastQwen4RollingEngine:
                 active_slots = [slot for slot in run.slots if slot is not None]
                 if not active_slots:
                     break
+
+                if trace is not None:
+                    trace.phase = "decode"
 
                 # Boundary handoff when finite batch drains to 1 live slot at an ordinary boundary.
                 if _maybe_b1_handoff(active_slots):

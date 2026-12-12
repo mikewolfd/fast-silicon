@@ -35,6 +35,8 @@ from typing import Any
 
 import numpy as np
 
+from ._codec_trace import trace_dispatch
+
 # ---------------------------------------------------------------------------
 # 1. Versioned `xort_g128` ABI Constants & Verified Masks (Zero MLX Import!)
 # ---------------------------------------------------------------------------
@@ -1578,6 +1580,7 @@ def gather_qmm_xor_trellis(
     allow_full_e_dequant = (e_dim == 1) or (avg_tok_per_exp >= 8.0)
 
     if not _metal_active(mx):
+        trace_dispatch(packed, "xort", "cpu", "gather")
         if m_tokens >= min_m and dequant_dtype is not None and allow_full_e_dequant:
             eff_deq_dt = _resolve_mlx_dtype(mx, dequant_dtype, default_bf16=True)
             w_deq = dequantize_xor_trellis_metal(p_3d, m_3d, K=k_dim, L=depth, dtype=eff_deq_dt)
@@ -1601,6 +1604,7 @@ def gather_qmm_xor_trellis(
 
     # Decoupled BF16/FP16/FP32 tile-dequant prefill path for M >= prefill_dequant_min_m
     if m_tokens >= min_m and allow_full_e_dequant:
+        trace_dispatch(packed, "xort", "mlx", "dequant_gather")
         eff_deq_dt = (
             x_2d.dtype
             if dequant_dtype is None
@@ -1638,6 +1642,7 @@ def gather_qmm_xor_trellis(
 
     # Low-batch M < prefill_dequant_min_m: high-speed QMV kernel (`dev_h2` default for MoE/gather)
     eff_lut = "dev_h2" if eff_lut_req == "auto" else eff_lut_req
+    trace_dispatch(packed, "xort", "metal", "qmv")
     out_flat = _launch_qmv_metal(
         mx,
         x_2d,

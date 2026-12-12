@@ -1,0 +1,1639 @@
+{
+  "deployment_approved": false,
+  "dense": [
+    {
+      "family": "qwen3",
+      "chip": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "source_sha256": "02ecb5eb3f49d1ce92a6efa08e109c2d07fba85d18fa47d058a0b0b864ab0dab",
+      "stages": {
+        "native": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            },
+            "end": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            }
+          },
+          "issue": null,
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 512
+          },
+          "peak_bytes": 3028536008,
+          "token_hash": "7f0967cb8fd234bda874e6a49fd74ff0c5524956749e445e6dcdba2e753578ef",
+          "correct": true,
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "pack": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            },
+            "end": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            }
+          },
+          "issue": null
+        },
+        "l5": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            },
+            "end": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            }
+          },
+          "issue": null,
+          "calls": {
+            "l5": 16,
+            "quantized_linear": 496
+          },
+          "peak_bytes": 2877082048,
+          "token_hash": "7f0967cb8fd234bda874e6a49fd74ff0c5524956749e445e6dcdba2e753578ef",
+          "correct": true,
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        }
+      },
+      "completed": true,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "family": "gemma4",
+      "chip": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "source_sha256": "2ce31d773f750722d4db62420a959e134130e2c5f2cd65a76515f69398e68298",
+      "stages": {
+        "native": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 4429643776,
+              "pageouts": 113146,
+              "swapouts": 319112
+            },
+            "end": {
+              "used_bytes": 4429643776,
+              "pageouts": 113316,
+              "swapouts": 319112
+            }
+          },
+          "issue": "paging_activity",
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 850
+          },
+          "peak_bytes": 4023078080,
+          "token_hash": "c24427478498b71d5fc38e13f48b6c1d4cc51c83c9871bf5d8e51367ad1ae3f0",
+          "correct": true,
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "a3b8596aade6bdcf7cd601e016b333bd5a54d7abd3332a3def2e1fe2bfe54e9f"
+        }
+      },
+      "completed": false,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "family": "gemma4",
+      "chip": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "source_sha256": "eb8785c2f3f05617ad9622c5699e0358150a0edbf35949b956940385014e904b",
+      "stages": {
+        "native": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 4429643776,
+              "pageouts": 113463,
+              "swapouts": 319112
+            },
+            "end": {
+              "used_bytes": 4429643776,
+              "pageouts": 113573,
+              "swapouts": 319112
+            }
+          },
+          "issue": "paging_activity",
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 850
+          },
+          "peak_bytes": 4024061192,
+          "token_hash": "c24427478498b71d5fc38e13f48b6c1d4cc51c83c9871bf5d8e51367ad1ae3f0",
+          "correct": true,
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "a3b8596aade6bdcf7cd601e016b333bd5a54d7abd3332a3def2e1fe2bfe54e9f"
+        }
+      },
+      "completed": false,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "family": "gemma4",
+      "chip": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "source_sha256": "126975ce3b2cd6a8fa3b17033bbc24df65864cce0c954a217af048585286cd4d",
+      "stages": {
+        "native": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            }
+          },
+          "issue": null,
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 850
+          },
+          "peak_bytes": 4028583152,
+          "token_hash": "c24427478498b71d5fc38e13f48b6c1d4cc51c83c9871bf5d8e51367ad1ae3f0",
+          "correct": true,
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "a3b8596aade6bdcf7cd601e016b333bd5a54d7abd3332a3def2e1fe2bfe54e9f"
+        },
+        "pack": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            }
+          },
+          "issue": null
+        },
+        "l5": {
+          "status": 0,
+          "pressure": {
+            "start": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 6295322624,
+              "pageouts": 121394,
+              "swapouts": 447836
+            }
+          },
+          "issue": null,
+          "calls": {
+            "l5": 16,
+            "quantized_linear": 834
+          },
+          "peak_bytes": 4002745560,
+          "token_hash": "c24427478498b71d5fc38e13f48b6c1d4cc51c83c9871bf5d8e51367ad1ae3f0",
+          "correct": true,
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "a3b8596aade6bdcf7cd601e016b333bd5a54d7abd3332a3def2e1fe2bfe54e9f"
+        }
+      },
+      "completed": true,
+      "swap_delta_mib": 0.0
+    }
+  ],
+  "qwen4": [
+    {
+      "sha256": "616a938bf7d3f6e24d122b24f200c122d4ea3b1b04836f85fec8a72c55deb92c",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 15673,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 15673,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15673,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16536498368,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8-canary"
+    },
+    {
+      "sha256": "a759551bfc2561e4c6a33180a506ff163c2f3f88999bcbe33f775b72aa5b946a",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16536449216,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8b-canary"
+    },
+    {
+      "sha256": "dd9c582963722dcd71a5b6ebbc2e301dc22f489a246c5294b65b406cb074fba6",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16536350936,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8c-canary"
+    },
+    {
+      "sha256": "ba881186e9aa2c4001d2b7073e98c0ae23255ad81e73aa5214cd26d80f176fa3",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16536563904,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8d-canary"
+    },
+    {
+      "sha256": "8992cc7335d06c27b1f1c32c22d5ad8cc441ff640874ecf0148f4479d40591b7",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17225,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 17165169168,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8io-canary"
+    },
+    {
+      "sha256": "79384cd5a6246725aaf225053a3a240c019dd1a0bbb651840ac15273ab80ae05",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16535826672,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8pace-canary"
+    },
+    {
+      "sha256": "3b21e01a75ca7d64a754deb62b948d870ee26baa0ec59c2531b2f7bd0728551e",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "e8",
+      "pack_hash": "34f9a826a5ad5cd70780501412eb350eb5e1018839f715abd335192e1d3931cd",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17277,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "a81c65d61db345e1a82f568d84da6a450b0ff12f9e2ccbc91d8e402db5323f73"
+      ],
+      "peak_bytes": 16535613680,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "e8slow-canary"
+    },
+    {
+      "sha256": "8a997632e40f604ca597a6049f763c19c0c8cad374a2a477cadcccad7d3c60c6",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15713,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 15945,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15531634184,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "l5-canary"
+    },
+    {
+      "sha256": "7944e3234653214c4e678dfd6266eadb8d21c52e74105a0afce45e35d42b15c8",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16195,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 16238,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15531371968,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "l5b-canary"
+    },
+    {
+      "sha256": "7bacd3487b24af578ea2a58e153ef8eee463d5ad5678e9d679b916d2d988a687",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16481,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15531355656,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "l5c-canary"
+    },
+    {
+      "sha256": "2b7ceacd05ef38eab712bb3b0ab78de8bb6d64bc03bc9d0712b775ba7ef1db61",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16728,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 16982,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15531388424,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "l5d-canary"
+    },
+    {
+      "sha256": "500c6786c8de2f1b99c35796e12ba14efe373d08769cf547455bb4ca5b032234",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17273,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15530896904,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "diagnostic_only",
+      "experiment": "l5pace-canary"
+    },
+    {
+      "sha256": "99eb785caa3219bc3544851791d15640ea89c47cefd39de92d370af533c54614",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "l5",
+      "pack_hash": "ba194ec04532945603c9678a89b2e4e3c16f1afb1f168f9e859f71f9761ae837",
+      "snapshot": "0ccc7590c2cb928ca3535646c7c8ef51dd643c7a5d69365cf1ffec80fea6b912",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 17771,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17533,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 17771,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 17771,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 17771,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 17771,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "bba3c73beee400edcab0525ebb3a4ac94bfa390ec97701de2d971653c51b5d98"
+      ],
+      "peak_bytes": 15530356112,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "nax",
+              "grouped"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "direct"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "l5slow-canary"
+    },
+    {
+      "sha256": "290cbec2dbcac13f3edb71f41da170cd75b3c5137d2dd832cbcc66391f0300df",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "native",
+      "pack_hash": null,
+      "snapshot": "7b8c7367cd504ebd81931b30a44a90b249adec23caa68195e7683676cdf74513",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 653918208,
+          "pageouts": 15139,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 653918208,
+          "pageouts": 15395,
+          "swapouts": 9703132
+        }
+      },
+      "phases": null,
+      "passes": 4,
+      "token_hashes": [
+        "78806fa39d379ffb48fccff5a725c57f56816ef6ee545671a22c91d5cc527a54"
+      ],
+      "peak_bytes": 17221868432,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "qmv"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "mlx",
+              "gather_qmm"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "native-canary"
+    },
+    {
+      "sha256": "5445722a5374351eba34d93ff45ce202d51f478c813c1c9663e904d71a171cc0",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "native",
+      "pack_hash": null,
+      "snapshot": "7b8c7367cd504ebd81931b30a44a90b249adec23caa68195e7683676cdf74513",
+      "reasons": [],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "before_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "after_load": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "after_warmup": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "after_generation": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        },
+        "after_close": {
+          "used_bytes": 645529600,
+          "pageouts": 15658,
+          "swapouts": 9703132
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "78806fa39d379ffb48fccff5a725c57f56816ef6ee545671a22c91d5cc527a54"
+      ],
+      "peak_bytes": 17303034744,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "qmv"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "mlx",
+              "gather_qmm"
+            ]
+          ]
+        }
+      },
+      "verdict": "diagnostic_only",
+      "experiment": "native-phase-canary"
+    },
+    {
+      "sha256": "1adf335d477c11fb5e351e091eeb4df5c0ecfe61ceb9c1629ff66d486b147539",
+      "host": "Apple M5",
+      "mlx": "0.32.5",
+      "codec": "native",
+      "pack_hash": null,
+      "snapshot": "7b8c7367cd504ebd81931b30a44a90b249adec23caa68195e7683676cdf74513",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 15401,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 15657,
+          "swapouts": 9703132
+        }
+      },
+      "phases": null,
+      "passes": 4,
+      "token_hashes": [
+        "78806fa39d379ffb48fccff5a725c57f56816ef6ee545671a22c91d5cc527a54"
+      ],
+      "peak_bytes": 17219869584,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "qmv"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "mlx",
+              "gather_qmm"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "native2-canary"
+    },
+    {
+      "sha256": "efa3bd1d09334c20cfa9414ac81b00c3cacd80edd743036d9dfd31d4c55386b8",
+      "host": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "codec": "native",
+      "pack_hash": null,
+      "snapshot": "08212f5419245c95b206aa3a154beea9b3d3ede22957df24b8b065d95440e0c0",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 6295322624,
+          "pageouts": 120950,
+          "swapouts": 447836
+        },
+        "end": {
+          "used_bytes": 6295322624,
+          "pageouts": 121394,
+          "swapouts": 447836
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 6295322624,
+          "pageouts": 120950,
+          "swapouts": 447836
+        },
+        "before_load": {
+          "used_bytes": 6295322624,
+          "pageouts": 120950,
+          "swapouts": 447836
+        },
+        "after_load": {
+          "used_bytes": 6295322624,
+          "pageouts": 121355,
+          "swapouts": 447836
+        },
+        "after_warmup": {
+          "used_bytes": 6295322624,
+          "pageouts": 121394,
+          "swapouts": 447836
+        },
+        "after_generation": {
+          "used_bytes": 6295322624,
+          "pageouts": 121394,
+          "swapouts": 447836
+        },
+        "after_close": {
+          "used_bytes": 6295322624,
+          "pageouts": 121394,
+          "swapouts": 447836
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "172c70548ad7ea1e95e02acbc210ded768e489301d9c1ddfbeae3ba4cdf1416b"
+      ],
+      "peak_bytes": 21653266112,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "qmv"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "mlx",
+              "gather_qmm"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "trace-canary"
+    },
+    {
+      "sha256": "d0d656243bb26a4ee6330e6164371755cec8a6d022c966bbbcced528b59b225c",
+      "host": "Apple M4 Pro",
+      "mlx": "0.32.4",
+      "codec": "native",
+      "pack_hash": null,
+      "snapshot": "08212f5419245c95b206aa3a154beea9b3d3ede22957df24b8b065d95440e0c0",
+      "reasons": [
+        "paging_activity"
+      ],
+      "counters": {
+        "start": {
+          "used_bytes": 5840044032,
+          "pageouts": 125138,
+          "swapouts": 447836
+        },
+        "end": {
+          "used_bytes": 5840044032,
+          "pageouts": 125356,
+          "swapouts": 447836
+        }
+      },
+      "phases": {
+        "before_verify": {
+          "used_bytes": 5840044032,
+          "pageouts": 125138,
+          "swapouts": 447836
+        },
+        "before_load": {
+          "used_bytes": 5840044032,
+          "pageouts": 125138,
+          "swapouts": 447836
+        },
+        "after_load": {
+          "used_bytes": 5840044032,
+          "pageouts": 125314,
+          "swapouts": 447836
+        },
+        "after_warmup": {
+          "used_bytes": 5840044032,
+          "pageouts": 125314,
+          "swapouts": 447836
+        },
+        "after_generation": {
+          "used_bytes": 5840044032,
+          "pageouts": 125356,
+          "swapouts": 447836
+        },
+        "after_close": {
+          "used_bytes": 5840044032,
+          "pageouts": 125356,
+          "swapouts": 447836
+        }
+      },
+      "passes": 4,
+      "token_hashes": [
+        "172c70548ad7ea1e95e02acbc210ded768e489301d9c1ddfbeae3ba4cdf1416b"
+      ],
+      "peak_bytes": 21660196616,
+      "dispatch": {
+        "prefill": {
+          "layers": 40,
+          "paths": [
+            [
+              "metal",
+              "qmv"
+            ]
+          ]
+        },
+        "decode": {
+          "layers": 40,
+          "paths": [
+            [
+              "mlx",
+              "gather_qmm"
+            ]
+          ]
+        }
+      },
+      "verdict": "invalid",
+      "experiment": "trace-canary3"
+    }
+  ]
+}

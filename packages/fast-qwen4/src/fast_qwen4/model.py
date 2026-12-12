@@ -12,6 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared._codec_trace import current_trace, trace_forward
 from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16
 from fast_shared.gdn_kernels import (
     GDN_BLK32_STATE_MODES,
@@ -1971,6 +1972,11 @@ class _ExpertProjection(nn.Module):
         self.spec = None
 
     def __call__(self, x, lhs, rhs, *, sorted_indices=True):
+        if (trace := current_trace.get()) is not None:
+            trace.record(
+                self, "native", "cpu" if mx.default_device() == mx.cpu else "mlx",
+                "gather_qmm" if self.spec is not None else "gather_mm",
+            )
         if self.spec is not None:
             return mx.gather_qmm(
                 x,
@@ -2271,6 +2277,8 @@ class _SwitchGLU(nn.Module):
             )
         qmv_bits = self._can_qmv_metal(x, experts, exact=exact)
         if qmv_bits is not None:
+            if (trace := current_trace.get()) is not None:
+                trace.record(self, "native", "metal", "qmv")
             return moe_qmv_uniform_switch_glu(
                 x,
                 self.gate_up_proj.weight,
@@ -3849,6 +3857,7 @@ class Qwen4LanguageModel(nn.Module):
         )
 
     def start_decode_b1(self, inputs, cache):
+        trace_forward(self, 1)
         hidden = mx.tile(self.embed_tokens(inputs), (1, 1, self.config.hc_count))
         step = self._decode_b1_layer(0, hidden, None, cache)
         mx.async_eval(*(part for part in step if part is not None))
@@ -3956,6 +3965,7 @@ class Qwen4LanguageModel(nn.Module):
                 )
             return out
 
+        trace_forward(self, b)
         is_ragged = any(val != t for val in eff_lengths)
         eff_v_lens = tuple(eff_lengths) if is_ragged else None
         embeddings = self.embed_tokens(inputs)
@@ -4070,6 +4080,7 @@ class Qwen4LanguageModel(nn.Module):
                 and mx.metal.is_available()
             )
             if use_fused_prefill:
+                trace_forward(self, 1)
                 normed = None
                 for i, layer in enumerate(self.layers):
                     state = cache.ple_states.get(i) if cache is not None else None
@@ -4258,6 +4269,7 @@ class Qwen4LanguageModel(nn.Module):
                 and mx.default_device() == mx.gpu
                 and mx.metal.is_available()
             )
+            trace_forward(self, 1)
             normed = None
             for i, layer in enumerate(self.layers):
                 ple_state = cache.ple_states.get(i)

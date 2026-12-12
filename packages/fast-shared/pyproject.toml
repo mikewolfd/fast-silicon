@@ -51,4 +51,4 @@ fast-gpu-queue = "fast_shared.gpu_queue:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fast_shared = ["include/*.hpp"]
+fast_shared = ["include/*.hpp", "workload_scenarios.json"]

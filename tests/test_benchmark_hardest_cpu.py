@@ -1308,7 +1308,7 @@ def test_benchmark_hardest_include_skywork_removed_and_lock_unified_cpu(
 
         return _Proc()
 
-    monkeypatch.setattr(bh.subprocess, "run", _fake_extra_subproc)
+    monkeypatch.setattr(bh, "run_extra_process", _fake_extra_subproc)
 
     # 1. Custom --lock-path sets FAST_SILICON_GPU_LOCK_PATH WITHOUT setting M4_GPU_LOCK_HELD /
     #    FAST_SILICON_GPU_LOCK_HELD, and _run_extra_script_leg MUST NOT inject default-lock bypass env vars.
@@ -1930,7 +1930,7 @@ def test_worker_single_dashed_extra_flags_and_json_extra_leg_summary_cpu(
         )
         stderr = ""
 
-    monkeypatch.setattr(bh.subprocess, "run", lambda *_a, **_kw: _FakeProc())
+    monkeypatch.setattr(bh, "run_extra_process", lambda *_a, **_kw: _FakeProc())
     leg = bh._run_extra_script_leg("qwen4-hw-gate", ["python", "gate.py"], timeout_sec=60)
     assert leg["status"] == "failed"
     assert "prefill_5k_tok_s" in leg["summary"]

@@ -1,0 +1,126 @@
+{
+  "invoice": {
+    "id": "0007",
+    "vendor": "Café Delta",
+    "po": "",
+    "date": "20261205",
+    "page": "Page A-07 / 0007\nCafé Delta\nPO:\n20261205\nItem Qty Cents\nTea 2 250\nInk 1 350\nCredit −100",
+    "lines": [[2, 250], [1, 350]],
+    "credit": 100,
+    "table": [["Tea", "2", "250"], ["Ink", "1", "350"]]
+  },
+  "cases": [
+    {
+      "scenario": "question-answering", "subtask": "quote", "question": "Which invoice number appears on page A-07?",
+      "good": "0007", "bad": "7"
+    },
+    {
+      "scenario": "question-answering", "subtask": "field-status", "fields": ["po", "ship_to", "date"],
+      "good": ["blank", "absent", "present"], "bad": ["blank", "blank", "present"]
+    },
+    {
+      "scenario": "original-writing", "subtask": "title", "keywords": ["orchard", "budget"],
+      "good": {"text": "Orchard budget highlights", "finish_reason": "stop"},
+      "bad": {"text": "Orchard budget highlights", "finish_reason": "length"}
+    },
+    {
+      "scenario": "verbatim-transcription", "subtask": "invoice",
+      "good": "Page A-07 / 0007\nCafé Delta\nPO:\n20261205\nItem Qty Cents\nTea 2 250\nInk 1 350\nCredit −100",
+      "bad": "Page A-07 / 0007\nCafé Delta\nPO:\n20261205\nItem Qty Cents\nTea 2 250\nInk 1 350\nCredit 100"
+    },
+    {
+      "scenario": "layout-conversion", "subtask": "title-and-table",
+      "good": "# Page A-07 / 0007\n\nCafé Delta\n| Item | Qty | Cents |\n|---|---|---|\n| Tea | 2 | 250 |\n| Ink | 1 | 350 |",
+      "bad": "# Page A-07 / 0007 Café Delta\n| Item | Qty | Cents |\n|---|---|---|\n| Tea | 2 | 250 |\n| Ink | 1 | 350 |"
+    },
+    {
+      "scenario": "structured-extraction", "subtask": "invoice",
+      "schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "date", "po", "ship_to", "balance"],
+        "properties": {"id": {"type": "string"}, "date": {"type": "string"}, "po": {"type": "string"}, "ship_to": {"type": "null"}, "balance": {"type": "integer"}}
+      },
+      "good": {"id": "0007", "date": "2026-12-05", "po": "", "ship_to": null, "balance": 750},
+      "bad": {"id": "0007", "date": "2026-12-05", "po": "", "ship_to": null, "balance": 850}
+    },
+    {
+      "scenario": "structured-extraction", "subtask": "conflicts",
+      "values": {"po": [""], "ship_to": [null], "email": [], "owner": ["Delta", "Gamma"]},
+      "good": {"po": "", "ship_to": null, "owner": {"conflict": ["Delta", "Gamma"]}},
+      "bad": {"po": "", "ship_to": null, "owner": "Gamma"}
+    },
+    {
+      "scenario": "template-completion", "subtask": "fixed-receipt", "template": "Filed  {id} • {vendor}\nPO [{po}]",
+      "good": "Filed  0007 • Café Delta\nPO []", "bad": "Filed 0007 • Café Delta\nPO []"
+    },
+    {
+      "scenario": "editing-revision", "subtask": "redact-first",
+      "revision": "v2", "source": "Ticket A-07\nTicket A-070", "from": "Ticket A-07", "to": "Ticket [redacted]",
+      "good": {"revision": "v2", "text": "Ticket [redacted]\nTicket A-070"},
+      "bad": {"revision": "v2", "text": "Ticket [redacted]\nTicket [redacted]0"}
+    },
+    {
+      "scenario": "summarization-rewriting-translation", "subtask": "attributed-quote",
+      "speaker": "The clerk", "quote": "Item 7 was not approved.",
+      "good": "The clerk said \"Item 7 was not approved.\"", "bad": "The clerk said \"Item 7 was approved.\""
+    },
+    {
+      "scenario": "comparison-reconciliation", "subtask": "ledger",
+      "left": [{"id": "07", "cents": 20}, {"id": "07", "cents": 10}, {"id": "B", "cents": 5}, {"id": "C", "cents": 20}],
+      "right": [{"id": "C", "cents": 21}, {"id": "7", "cents": 30}, {"id": "07", "cents": 10}],
+      "good": {"rows": [["07", "duplicate", [0,1], [2]], ["7", "added", [], [1]], ["B", "removed", [2], []], ["C", "changed", [3], [0]]], "totals": [55,61]},
+      "bad": {"rows": [["07", "equal", [1], [2]], ["7", "added", [], [1]], ["B", "removed", [2], []], ["C", "changed", [3], [0]]], "totals": [55,61]}
+    },
+    {
+      "scenario": "classification-search-ranking", "subtask": "ranking", "relevance": {"A": 1, "B": 3, "C": 0},
+      "good": ["B", "A", "C"], "bad": ["A", "B", "C"]
+    },
+    {
+      "scenario": "classification-search-ranking", "subtask": "labels",
+      "labels": [["receipt", "memo", "unknown"], ["memo", "receipt", "unknown"], ["receipt", "memo", "unknown"]],
+      "answers": ["receipt", "receipt", "unknown"],
+      "good": [[0.8,0.1,0.1], [0.1,0.8,0.1], [0.1,0.1,0.8]],
+      "bad": [[0.8,0.1,0.1], [0.8,0.1,0.1], [0.1,0.1,0.8]]
+    },
+    {
+      "scenario": "calculation-reasoning", "subtask": "invoice-credit",
+      "good": {"subtotal": 850, "balance": 750, "unit": "USD cents"},
+      "bad": {"subtotal": 850, "balance": 750, "unit": "USD"}
+    },
+    {
+      "scenario": "visual-interpretation", "subtask": "paired-checkbox",
+      "labels": ["approved", "pending"], "images": [
+        ["11111011111","11011010001","10101010001","11011010001","11111011111"],
+        ["11111011111","10001011011","10001010101","10001011011","11111011111"]
+      ],
+      "good": ["approved", "pending"], "bad": ["approved", "approved"]
+    },
+    {
+      "scenario": "code-queries-tool-calls", "subtask": "tool", "question": "Look up the invoice.",
+      "good": {"tool_calls": [{"name": "lookup", "arguments": {"id": "0007"}}]},
+      "bad": {"tool_calls": [{"name": "lookup", "arguments": {"id": "7"}}]}
+    },
+    {
+      "scenario": "code-queries-tool-calls", "subtask": "no-call", "question": "What color is the ocean?",
+      "good": {"tool_calls": []}, "bad": {"tool_calls": [{"name": "lookup", "arguments": {"id": "0007"}}]}
+    },
+    {
+      "scenario": "verification-repair", "subtask": "invoice-number", "source": "Invoice 7\nRow 7", "wrong": "7",
+      "good": "Invoice 0007\nRow 7", "bad": "Invoice 0007\nRow 0007"
+    },
+    {
+      "scenario": "multi-turn", "subtask": "interleaved-fact-correction",
+      "events": [["A","set","April"], ["B","set","May"], ["A","set","June"], ["A","get",null], ["B","get",null]],
+      "good": [["A","June"], ["B","May"]], "bad": [["A","June"], ["B","June"]]
+    },
+    {
+      "scenario": "multi-turn", "subtask": "eviction-and-tool-replay",
+      "events": [
+        ["A","set","April"], ["A","set","June"], ["A","wait","t1"], ["A","cancel",null],
+        ["B","wait","t1"], ["A","result",["t1","stale"]], ["A","evict",null], ["A","get",null],
+        ["B","result",["t1","May"]], ["A","replay",null], ["A","get",null], ["B","get",null]
+      ],
+      "good": [["A",null], ["A","June"], ["B","May"]], "bad": [["A",null], ["A","stale"], ["B","May"]]
+    }
+  ]
+}

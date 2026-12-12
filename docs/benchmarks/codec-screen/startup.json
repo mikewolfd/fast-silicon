@@ -1,0 +1,950 @@
+{
+  "chip": "Apple M5",
+  "snapshot": "7b8c7367cd504ebd81931b30a44a90b249adec23caa68195e7683676cdf74513",
+  "deployment_approved": false,
+  "diagnostic_only": true,
+  "capacity_bytes": 25769803776,
+  "page_bytes": 16384,
+  "os": "27.2.1",
+  "mlx": "0.32.5",
+  "runs": {
+    "idle": {
+      "source_sha256": "14d22dddc662ddcf633df09b3541f47e766fa3c8c1e9bc0bfdaf81c318408494",
+      "receipt_sha256": "44304f159efa61ed04581d616998ffbcc993783620119e645ce7c55445f19c9e",
+      "probe": "control",
+      "reasons": [],
+      "strict": true,
+      "contended_ticks": 1,
+      "ticks": 6,
+      "events_count": 62,
+      "selected_events": [
+        {
+          "phase": "start",
+          "active": 0,
+          "physical": 108315416,
+          "physical_peak": 108315416,
+          "combined_peak": 108315416,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 811701,
+            "File-backed pages": 438776,
+            "Pages wired down": 127028,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65345,
+            "Pageins": 192714540,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": null,
+          "issue": null
+        },
+        {
+          "phase": "idle",
+          "active": 0,
+          "physical": 108397336,
+          "physical_peak": 108430104,
+          "combined_peak": 108430104,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 815356,
+            "File-backed pages": 438786,
+            "Pages wired down": 118570,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65330,
+            "Pageins": 192714738,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": null,
+          "issue": null
+        },
+        {
+          "phase": "closed",
+          "active": 0,
+          "physical": 108397336,
+          "physical_peak": 108430104,
+          "combined_peak": 108430104,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 815356,
+            "File-backed pages": 438786,
+            "Pages wired down": 118570,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65330,
+            "Pageins": 192714741,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": null,
+          "issue": null
+        }
+      ],
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 18900,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 18900,
+          "swapouts": 9703132
+        }
+      },
+      "wired_sampling": null,
+      "uncached_shards": 0,
+      "read_requested": null
+    },
+    "native": {
+      "source_sha256": "786af1e3584517bfd28532fcb9e947e252d148b4357098d5117121e14460b449",
+      "receipt_sha256": "f0c0cd086c86f3156d3d0d8ce818e457ee28472c38b2567c7e60b11509b2caff",
+      "probe": "startup",
+      "reasons": [
+        "paging_activity"
+      ],
+      "strict": true,
+      "contended_ticks": 0,
+      "ticks": 1,
+      "events_count": 34,
+      "selected_events": [
+        {
+          "phase": "start",
+          "active": 0,
+          "physical": 108495640,
+          "physical_peak": 108495640,
+          "combined_peak": 108495640,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 814189,
+            "Pages speculative": 2798,
+            "File-backed pages": 438786,
+            "Pages wired down": 123616,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65325,
+            "Pageins": 192714787,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 0,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "tokenizer",
+          "active": 0,
+          "physical": 220447560,
+          "physical_peak": 220447560,
+          "combined_peak": 220447560,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 807033,
+            "Pages speculative": 2798,
+            "File-backed pages": 439104,
+            "Pages wired down": 123684,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65325,
+            "Pageins": 192715078,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 5197824,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "ple",
+          "active": 13412,
+          "physical": 231719824,
+          "physical_peak": 231719824,
+          "combined_peak": 231719824,
+          "mapped": 0,
+          "cache": 4,
+          "peak": 13412,
+          "vm": {
+            "Pages free": 806301,
+            "Pages speculative": 2798,
+            "File-backed pages": 439112,
+            "Pages wired down": 118881,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65325,
+            "Pageins": 192715254,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 5738496,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "head",
+          "active": 2312139528,
+          "physical": 2581547288,
+          "physical_peak": 2581547288,
+          "combined_peak": 4482238744,
+          "mapped": 1900691456,
+          "cache": 56,
+          "peak": 2312139536,
+          "vm": {
+            "Pages free": 546679,
+            "Pages speculative": 2805,
+            "File-backed pages": 554891,
+            "Pages wired down": 262331,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65324,
+            "Pageins": 192823247,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 1902673920,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.10",
+          "active": 6460746780,
+          "physical": 6984093560,
+          "physical_peak": 6984093560,
+          "combined_peak": 8884785016,
+          "mapped": 1900691456,
+          "cache": 249573692,
+          "peak": 6710320156,
+          "vm": {
+            "Pages free": 20696,
+            "Pages speculative": 49,
+            "File-backed pages": 812709,
+            "Pages wired down": 530217,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65320,
+            "Pageins": 193093138,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 6461693952,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.16",
+          "active": 8575165740,
+          "physical": 9115619864,
+          "physical_peak": 9115619864,
+          "combined_peak": 11016311320,
+          "mapped": 1900691456,
+          "cache": 266171868,
+          "peak": 8824739116,
+          "vm": {
+            "Pages free": 21301,
+            "Pages speculative": 49,
+            "File-backed pages": 681841,
+            "Pages wired down": 660454,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65320,
+            "Pageins": 193220759,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 8575934464,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.17",
+          "active": 8927577088,
+          "physical": 9492157048,
+          "physical_peak": 9492157048,
+          "combined_peak": 11392848504,
+          "mapped": 1900691456,
+          "cache": 290236168,
+          "peak": 9194976256,
+          "vm": {
+            "Pages free": 20990,
+            "Pages speculative": 49,
+            "File-backed pages": 659142,
+            "Pages wired down": 683463,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 65320,
+            "Pageins": 193242023,
+            "Pageouts": 18900,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 18900,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 8928206848,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.18",
+          "active": 9279988436,
+          "physical": 9811333848,
+          "physical_peak": 9811333848,
+          "combined_peak": 11692233432,
+          "mapped": 1880899584,
+          "cache": 256893836,
+          "peak": 9529561812,
+          "vm": {
+            "Pages free": 21458,
+            "Pages speculative": 49,
+            "File-backed pages": 640710,
+            "Pages wired down": 702962,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63791,
+            "Pageins": 193263288,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 9280495616,
+            "written_bytes": 10141696
+          },
+          "issue": "paging_activity"
+        },
+        {
+          "phase": "closed",
+          "active": 8,
+          "physical": 9691058880,
+          "physical_peak": 9811530456,
+          "combined_peak": 9811530456,
+          "mapped": 0,
+          "cache": 9536882264,
+          "peak": 9529561812,
+          "vm": {
+            "Pages free": 27000,
+            "Pages speculative": 49,
+            "File-backed pages": 640710,
+            "Pages wired down": 702961,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63370,
+            "Pageins": 193263291,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 9280495616,
+            "written_bytes": 10141696
+          },
+          "issue": "paging_activity"
+        }
+      ],
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 18900,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19113,
+          "swapouts": 9703132
+        }
+      },
+      "wired_sampling": null,
+      "uncached_shards": 0,
+      "read_requested": null
+    },
+    "read": {
+      "source_sha256": "62627b58eeda567b85cf8367d08c43c49595e668cd9c41020d6d7dde2ff06e26",
+      "receipt_sha256": "e66e6d7728a797d4243541f0f326a657b3453775a129cf709f4df1c75428eabf",
+      "probe": "read",
+      "reasons": [],
+      "strict": true,
+      "contended_ticks": 0,
+      "ticks": 1,
+      "events_count": 38,
+      "selected_events": [
+        {
+          "phase": "start",
+          "active": 0,
+          "physical": 108430104,
+          "physical_peak": 108430104,
+          "combined_peak": 108430104,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 611435,
+            "Pages speculative": 184,
+            "File-backed pages": 643811,
+            "Pages wired down": 123551,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63346,
+            "Pageins": 193263863,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 1011712,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "read.9663676416",
+          "active": 0,
+          "physical": 114492184,
+          "physical_peak": 114492184,
+          "combined_peak": 114492184,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 586301,
+            "Pages speculative": 184,
+            "File-backed pages": 668580,
+            "Pages wired down": 118864,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63346,
+            "Pageins": 193287172,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 406818816,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        },
+        {
+          "phase": "closed",
+          "active": 0,
+          "physical": 114492184,
+          "physical_peak": 114492184,
+          "combined_peak": 114492184,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 586300,
+            "Pages speculative": 184,
+            "File-backed pages": 668580,
+            "Pages wired down": 118864,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63346,
+            "Pageins": 193287175,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 406818816,
+            "written_bytes": 10141696
+          },
+          "issue": null
+        }
+      ],
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19113,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19113,
+          "swapouts": 9703132
+        }
+      },
+      "wired_sampling": null,
+      "uncached_shards": 0,
+      "read_requested": 9663676416
+    },
+    "uncached": {
+      "source_sha256": "e7fc60c22bb756b6e608988d6a456bd06d1f0a0d60d3d73bcde31a8383e25c37",
+      "receipt_sha256": "227dd16b5b562ea1f1e0e6010ec7607b21520a27859cc52c142a903c2c5ed0a9",
+      "probe": "startup",
+      "reasons": [
+        "paging_activity"
+      ],
+      "strict": true,
+      "contended_ticks": 0,
+      "ticks": 2,
+      "events_count": 33,
+      "selected_events": [
+        {
+          "phase": "start",
+          "active": 0,
+          "physical": 108577560,
+          "physical_peak": 108577560,
+          "combined_peak": 108577560,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 586112,
+            "Pages speculative": 375,
+            "File-backed pages": 668895,
+            "Pages wired down": 123551,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287362,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 0,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "tokenizer",
+          "active": 0,
+          "physical": 220513120,
+          "physical_peak": 220513120,
+          "combined_peak": 220513120,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 578983,
+            "Pages speculative": 375,
+            "File-backed pages": 669191,
+            "Pages wired down": 123620,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287647,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4837376,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "ple",
+          "active": 13412,
+          "physical": 231605136,
+          "physical_peak": 231605136,
+          "combined_peak": 231605136,
+          "mapped": 0,
+          "cache": 4,
+          "peak": 13412,
+          "vm": {
+            "Pages free": 578641,
+            "Pages speculative": 384,
+            "File-backed pages": 669218,
+            "Pages wired down": 118788,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287832,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "head",
+          "active": 2312139528,
+          "physical": 2581547288,
+          "physical_peak": 2581547288,
+          "combined_peak": 4482238744,
+          "mapped": 1900691456,
+          "cache": 56,
+          "peak": 2312139536,
+          "vm": {
+            "Pages free": 434802,
+            "Pages speculative": 384,
+            "File-backed pages": 669218,
+            "Pages wired down": 262242,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287844,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.10",
+          "active": 6460746780,
+          "physical": 6983978872,
+          "physical_peak": 6983978872,
+          "combined_peak": 8884670328,
+          "mapped": 1900691456,
+          "cache": 249573692,
+          "peak": 6710320156,
+          "vm": {
+            "Pages free": 166286,
+            "Pages speculative": 384,
+            "File-backed pages": 669218,
+            "Pages wired down": 530127,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287892,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.16",
+          "active": 8575165740,
+          "physical": 9115505104,
+          "physical_peak": 9115505104,
+          "combined_peak": 11016196560,
+          "mapped": 1900691456,
+          "cache": 266171868,
+          "peak": 8824739116,
+          "vm": {
+            "Pages free": 36046,
+            "Pages speculative": 384,
+            "File-backed pages": 669218,
+            "Pages wired down": 660361,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287910,
+            "Pageouts": 19113,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19113,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": null
+        },
+        {
+          "phase": "materialize.layers.17",
+          "active": 8927577088,
+          "physical": 9492042288,
+          "physical_peak": 9492042288,
+          "combined_peak": 11330130480,
+          "mapped": 1838088192,
+          "cache": 290236168,
+          "peak": 9194976256,
+          "vm": {
+            "Pages free": 17312,
+            "Pages speculative": 119,
+            "File-backed pages": 664995,
+            "Pages wired down": 683370,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287934,
+            "Pageouts": 19117,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19117,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": "paging_activity"
+        },
+        {
+          "phase": "closed",
+          "active": 8,
+          "physical": 9371652632,
+          "physical_peak": 9492206128,
+          "combined_peak": 9492206128,
+          "mapped": 0,
+          "cache": 9217813248,
+          "peak": 9194976256,
+          "vm": {
+            "Pages free": 22434,
+            "Pages speculative": 120,
+            "File-backed pages": 664998,
+            "Pages wired down": 683369,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 63299,
+            "Pageins": 193287938,
+            "Pageouts": 19117,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19117,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 4952064,
+            "written_bytes": 10145792
+          },
+          "issue": "paging_activity"
+        }
+      ],
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19113,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "wired_sampling": null,
+      "uncached_shards": 3,
+      "read_requested": null
+    },
+    "monitor": {
+      "source_sha256": "0a992deff33966e48ce3c04494246ca9fe3bc9ae5840549f07daa7dbf0e0b3c6",
+      "receipt_sha256": "f7ba5f8aafb9adee9f8801f7ebbd0d51696d650e93859f54251182acb6f5a43b",
+      "probe": "control",
+      "reasons": [],
+      "strict": true,
+      "contended_ticks": 0,
+      "ticks": 6,
+      "events_count": 62,
+      "selected_events": [
+        {
+          "phase": "start",
+          "active": 0,
+          "physical": 108610328,
+          "physical_peak": 108610328,
+          "combined_peak": 108610328,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 559973,
+            "Pages speculative": 606,
+            "File-backed pages": 691459,
+            "Pages wired down": 123525,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 62054,
+            "Pageins": 193314225,
+            "Pageouts": 19117,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19117,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 0,
+            "written_bytes": 10153984
+          },
+          "issue": null
+        },
+        {
+          "phase": "idle",
+          "active": 0,
+          "physical": 108659480,
+          "physical_peak": 108692248,
+          "combined_peak": 108692248,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 560998,
+            "Pages speculative": 606,
+            "File-backed pages": 691470,
+            "Pages wired down": 118815,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 62036,
+            "Pageins": 193314410,
+            "Pageouts": 19117,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19117,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 0,
+            "written_bytes": 10153984
+          },
+          "issue": null
+        },
+        {
+          "phase": "closed",
+          "active": 0,
+          "physical": 108659480,
+          "physical_peak": 108692248,
+          "combined_peak": 108692248,
+          "mapped": 0,
+          "cache": 0,
+          "peak": 0,
+          "vm": {
+            "Pages free": 560998,
+            "Pages speculative": 606,
+            "File-backed pages": 691470,
+            "Pages wired down": 118815,
+            "Compressions": 250841862,
+            "Pages occupied by compressor": 62036,
+            "Pageins": 193314413,
+            "Pageouts": 19117,
+            "Swapouts": 9703132
+          },
+          "counters": {
+            "used_bytes": 645529600,
+            "pageouts": 19117,
+            "swapouts": 9703132
+          },
+          "io": {
+            "read_bytes": 0,
+            "written_bytes": 10153984
+          },
+          "issue": null
+        }
+      ],
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "wired_sampling": {
+        "samples": 48,
+        "unavailable": 0,
+        "peak_bytes": 2029420544,
+        "limit_bytes": 20100446945
+      },
+      "uncached_shards": 0,
+      "read_requested": null
+    }
+  }
+}

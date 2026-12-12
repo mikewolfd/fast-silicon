@@ -38,6 +38,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ._codec_trace import trace_dispatch
 from .hw_check import supports_apple10_nax, supports_metal4_bf16
 
 E8_DIM: int = 8
@@ -1988,6 +1989,7 @@ def gather_qmm_e8(
         )
 
     if not _metal_active():
+        trace_dispatch(codes, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cpu(
             x_2d,
             codes,
@@ -2007,6 +2009,7 @@ def gather_qmm_e8(
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
     kern = _get_e8_decode_kernel(bits, k_lanes, symmetric, compand_mode)
+    trace_dispatch(codes, "e8", "metal", "direct")
     (out_flat,) = kern(
         inputs=[x_2d, codes, scales, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -2446,6 +2449,7 @@ def gather_qmm_e8_cl1152(
         )
 
     if not _metal_active():
+        trace_dispatch(cl_fused, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cl1152_cpu(
             x_2d,
             cl_fused,
@@ -2465,6 +2469,7 @@ def gather_qmm_e8_cl1152(
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
     kern = _get_e8_2b_cl1152_kernel(k_lanes, symmetric, compand_mode)
+    trace_dispatch(cl_fused, "e8", "metal", "direct")
     (out_flat,) = kern(
         inputs=[x_2d, cl_fused, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -5137,6 +5142,7 @@ def gather_qmm_e8_grouped(
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
+        trace_dispatch(codes, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cpu(
             x_2d,
             codes,
@@ -5221,6 +5227,7 @@ def gather_qmm_e8_grouped(
     params = _get_u32_params(n_dim, k_dim, m_tasks)
 
     if mode == "sparse":
+        trace_dispatch(codes, "e8", "metal", "sparse")
         k_lanes = _select_k_lanes(k_dim)
         subs_per_simd = 32 // k_lanes
         rn = _sparse_grouped_rn(eff_bt, cl1152=False, compand_mode=compand_mode)
@@ -5243,6 +5250,7 @@ def gather_qmm_e8_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
+        trace_dispatch(codes, "e8", "nax", "grouped")
         plan = _select_e8_nax_grouped_plan(eff_bt)
         threads = plan.num_sgs * 32
         n_tgs = (n_dim + plan.bn - 1) // plan.bn
@@ -5263,6 +5271,7 @@ def gather_qmm_e8_grouped(
             output_dtypes=[x_2d.dtype],
         )
     else:
+        trace_dispatch(codes, "e8", "simdgroup", "grouped")
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(
@@ -5366,6 +5375,7 @@ def gather_qmm_e8_cl1152_grouped(
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
+        trace_dispatch(cl_fused, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cl1152_cpu(
             x_2d,
             cl_fused,
@@ -5444,6 +5454,7 @@ def gather_qmm_e8_cl1152_grouped(
     params = _get_u32_params(n_dim, k_dim, m_tasks)
 
     if mode == "sparse":
+        trace_dispatch(cl_fused, "e8", "metal", "sparse")
         k_lanes = _select_k_lanes(k_dim)
         subs_per_simd = 32 // k_lanes
         rn = _sparse_grouped_rn(eff_bt, cl1152=True, compand_mode=compand_mode)
@@ -5467,6 +5478,7 @@ def gather_qmm_e8_cl1152_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
+        trace_dispatch(cl_fused, "e8", "nax", "grouped")
         plan = _select_e8_nax_grouped_plan(eff_bt)
         threads = plan.num_sgs * 32
         n_tgs = (n_dim + plan.bn - 1) // plan.bn
@@ -5488,6 +5500,7 @@ def gather_qmm_e8_cl1152_grouped(
             output_dtypes=[x_2d.dtype],
         )
     else:
+        trace_dispatch(cl_fused, "e8", "simdgroup", "grouped")
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(

@@ -21,6 +21,23 @@ PACKAGES: tuple[str, ...] = (
 )
 MONOREPO_ONLY_PACKAGES: tuple[str, ...] = ("fast-pplx", "fast-qwen3", "fast-ocr", "fast-worker")
 
+# These validators and profiling instructions belong to the monorepo. A sibling
+# checkout may lack them entirely or contain an older, incompatible version.
+MONOREPO_OWNED = {
+    "fast-shared": {
+        "skills/apple-silicon-ml-optimizer/SKILL.md",
+        "skills/apple-silicon-ml-optimizer/references/profiling.md",
+        "skills/frontier-ml-architect/SKILL.md",
+        "skills/frontier-math-prover/SKILL.md",
+        "src/fast_shared/workload_scenarios.json",
+        "src/fast_shared/_codec_trace.py",
+        "src/fast_shared/outcome_eval/evidence.py",
+        "src/fast_shared/outcome_eval/qualification.py",
+        "tests/test_evidence_cpu.py",
+        "tests/test_qualification_cpu.py",
+    },
+}
+
 IGNORED_DIR_PARTS = {
     ".git",
     ".venv",
@@ -239,8 +256,9 @@ def _transform_content(pkg: str, rel: str, raw: bytes) -> bytes:
 
 def sync_package(src_pkg: Path, dst_pkg: Path, *, check: bool) -> tuple[int, int, int]:
     """Return `(copied, removed, unchanged)` counts for one package."""
-    expected = set(list_clean_files(src_pkg))
-    existing = set(list_dest_tracked_candidates(dst_pkg))
+    owned = MONOREPO_OWNED.get(src_pkg.name, set())
+    expected = set(list_clean_files(src_pkg)) - owned
+    existing = set(list_dest_tracked_candidates(dst_pkg)) - owned
     to_remove = sorted(existing - expected)
     copied = 0
     unchanged = 0

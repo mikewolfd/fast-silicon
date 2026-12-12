@@ -365,6 +365,10 @@ Load only the reference file matching your active task:
 
 ---
 
+## Profiling ML-assisted proof search
+
+For ML design or performance claims, follow the [profiling guide](../apple-silicon-ml-optimizer/references/profiling.md). Analyze B=1 and multiple batches including B>8. Validate feasible sizes and document limits. Keep proof validity mandatory. Compare verified solutions per second and peak memory independently across the 8, 16, 24, 36 and 48 GB buckets. Distinguish concurrent problems from repeated attempts at one problem.
+
 ## Stacking Contract With Sibling Skills
 
 | Sibling Skill | What `frontier-math-prover` Owns | What the Sibling Skill Owns |

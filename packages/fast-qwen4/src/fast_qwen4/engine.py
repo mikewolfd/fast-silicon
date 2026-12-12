@@ -12,6 +12,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from fast_shared._codec_trace import CodecTrace, current_trace, engine_trace, request_digest
 from fast_shared.grammar import (
     DEFAULT_MAX_WHITESPACE_RUN,
     apply_loop_breaker_penalties_1d,
@@ -25,7 +26,7 @@ from fast_shared.grammar import (
     validate_json_against_schema,
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
-from fast_shared.runtime_lessons import resolve_safe_wired_limit_bytes
+from fast_shared.runtime_lessons import LiveMemoryGovernor, resolve_safe_wired_limit_bytes
 from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
@@ -54,6 +55,7 @@ _CACHE_LIMIT = 256 << 20
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
 _LIMIT_RESTORE = []
+_WIRED_LIMIT = None
 
 
 def _metal_active():
@@ -68,8 +70,9 @@ def _set_cap(name, limit, *, zero_is_unset=False):
         old = setter(limit)
         if (old != 0 or not zero_is_unset) and old <= limit:
             setter(old)
-        else:
-            _LIMIT_RESTORE.append((setter, old))
+            return old
+        _LIMIT_RESTORE.append((setter, old))
+        return limit
     except (RuntimeError, ValueError, NotImplementedError):
         pass
 
@@ -81,7 +84,7 @@ class Qwen4MemoryLimits:
         self._active = False
 
     def __enter__(self):
-        global _LIMIT_USERS
+        global _LIMIT_USERS, _WIRED_LIMIT
         with _LIMIT_LOCK:
             if self._active or not _metal_active():
                 return self
@@ -103,7 +106,7 @@ class Qwen4MemoryLimits:
                         respect_env=True,
                     )
                     if wired_cap is not None and wired_cap > 0:
-                        _set_cap(
+                        _WIRED_LIMIT = _set_cap(
                             "set_wired_limit",
                             wired_cap,
                             zero_is_unset=True,
@@ -121,12 +124,13 @@ class Qwen4MemoryLimits:
         return self
 
     def __exit__(self, *_):
-        global _LIMIT_USERS
+        global _LIMIT_USERS, _WIRED_LIMIT
         with _LIMIT_LOCK:
             if self._active:
                 self._active = False
                 _LIMIT_USERS -= 1
                 if _LIMIT_USERS == 0:
+                    _WIRED_LIMIT = None
                     while _LIMIT_RESTORE:
                         setter, limit = _LIMIT_RESTORE.pop()
                         try:
@@ -599,6 +603,7 @@ class FastQwen4Engine:
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
+        self._memory_governor = LiveMemoryGovernor()
         self._closed = False
         self.model = None
         self.vision_model = vision_model
@@ -668,11 +673,12 @@ class FastQwen4Engine:
             self._e8_backend = getattr(model, "_e8_backend", None)
             self._l5_dir = getattr(model, "_l5_dir", None)
             self._l5_backend = getattr(model, "_l5_backend", None)
+            self._xort_installed_layers: tuple[int, ...] = ()
             self._xort_dir: Path | None = None
             if xort_dir is not None:
                 from fast_shared.xort_io import install_xort_adapters_from_dir
 
-                install_xort_adapters_from_dir(self.model, xort_dir)
+                self._xort_installed_layers = tuple(install_xort_adapters_from_dir(self.model, xort_dir))
                 self._xort_dir = Path(xort_dir).expanduser().resolve()
             self.model_name = _infer_model_name(model_dir, self._model_dir, self.model)
             if tokenizer is None:
@@ -1019,6 +1025,29 @@ class FastQwen4Engine:
                 return False
             return True
 
+    @contextmanager
+    def capture_execution(self):
+        """Collect text generation evidence in the calling context, separate from token telemetry.
+
+        Dispatch counts describe Python kernel submissions, not hardware completion.
+        Consume the JSON-ready dictionary after leaving the context.
+        """
+        with self._lock:
+            if self._closed or self.model is None:
+                raise RuntimeError("Qwen4 engine is closed")
+            if current_trace.get() is not None:
+                raise RuntimeError("Nested execution capture is unsupported")
+            trace = CodecTrace(self, _WIRED_LIMIT if self._limits._active else None)
+            token = current_trace.set(trace)
+            try:
+                yield trace.result
+            except BaseException as exc:
+                trace.error(type(exc).__name__)
+                raise
+            finally:
+                current_trace.reset(token)
+                trace.finish()
+
     def resolve_indexer_mode(
         self,
         capacity: int,
@@ -1053,21 +1082,23 @@ class FastQwen4Engine:
         assert self.model is not None
         eff_indexer = self.resolve_indexer_mode(capacity, b_slots=1, mrope=mrope)
         eff_kv = self.resolve_kv_mode(capacity, b_slots=1) if kv_mode is None else kv_mode
-        if eff_indexer == "bf16":
-            return self.model.make_cache(
-                capacity,
-                gdn_state_mode=self.gdn_state_mode,
-                kv_mode=eff_kv,
+        indexer_opts = {}
+        if eff_indexer != "bf16":
+            indexer_opts = dict(
+                indexer_mode=eff_indexer,
+                indexer_jensen_beta=self.indexer_jensen_beta,
+                indexer_seed=self.indexer_seed,
+                indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
             )
-        return self.model.make_cache(
-            capacity,
-            gdn_state_mode=self.gdn_state_mode,
-            kv_mode=eff_kv,
-            indexer_mode=eff_indexer,
-            indexer_jensen_beta=self.indexer_jensen_beta,
-            indexer_seed=self.indexer_seed,
-            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+        cache = self.model.make_cache(
+            capacity, gdn_state_mode=self.gdn_state_mode, kv_mode=eff_kv, **indexer_opts
         )
+        if (trace := engine_trace(self)) is not None:
+            trace.admit(
+                cache, requested=1, configured=1, admitted=1, capacity=capacity,
+                gdn=self.gdn_state_mode, stage="single",
+            )
+        return cache
 
     def ensure_vision_loaded(self):
         """Lazily load the cached Qwen4 27L vision tower when requested (`fs-ygtw`)."""
@@ -1671,6 +1702,8 @@ class FastQwen4Engine:
         return freed
 
     def _prefill(self, ids, cache):
+        if (trace := engine_trace(self)) is not None:
+            trace.phase = "prefill"
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
         packed_caches = self._get_ple_packed_caches()
@@ -1696,10 +1729,14 @@ class FastQwen4Engine:
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
                 hidden = self._forward(tokens[:, sl], cache, embeds)
             self._release_prefill_pooled_bf16(cache)
+            if trace is not None:
+                trace.phase = "decode"
             return hidden
 
     def _prefill_with_streams(self, ids, cache, mtp_tracker):
         """Prefill target cache chunkwise while warming MTP with shifted `(tok[i+1], stream[i])` pairs."""
+        if (trace := engine_trace(self)) is not None:
+            trace.phase = "prefill"
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
         prev_stream = None
@@ -1753,6 +1790,8 @@ class FastQwen4Engine:
                     mtp_pos += w - 1
                 prev_stream = streams_chunk[:, -1:, :]
             self._release_prefill_pooled_bf16(cache)
+            if trace is not None:
+                trace.phase = "decode"
             return prev_stream
 
     def _decode(self, token_id, cache):
@@ -2758,6 +2797,12 @@ class FastQwen4Engine:
             )
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
+            if (trace := engine_trace(self)) is not None:
+                trace.requested_slots = req_slots
+                trace.result["request_digest"] = request_digest(
+                    encoded_prompts, resolved_schemas, max_tokens=eff_ans_max, temperature=temperature,
+                    thinking=eff_enable, whitespace_flexible=eff_ws,
+                )
             cache_key = (eff_b_slots, self.gdn_state_mode)
             rolling = self._rolling_cache.get(cache_key)
             if rolling is None:

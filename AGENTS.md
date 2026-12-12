@@ -64,6 +64,14 @@ make worker-status  # Strictly read-only fast-worker cluster/queue status
 make sync-check     # Verifies sibling-mirrored packages stay clean
 ```
 
+### Profiling and validation
+
+Apply the [profiling guide](packages/fast-shared/skills/apple-silicon-ml-optimizer/references/profiling.md) to every ML proposal, review and validation.
+
+- Always consider **B=1** and multiple batch sizes including **B>8**. B means examples processed together. Test 1, 2, 4, 8 and 16 plus relevant production sizes where safe. Report requested, admitted and observed active B. Explain any gaps or clamps.
+- Gate on accuracy independently for each capability. Review critical errors case by case. Judge speed and memory separately for each workload and batch. Choose the fastest qualified option that fits, and the smallest qualified option meeting the throughput and latency requirements.
+- Check the measured full-job peak against **8, 16, 24, 36 and 48 GB** decimal buckets under the chosen 78–80% policy. Reuse the measurement for every fitting bucket. Keep hardware support and live headroom separate. Withhold a winner when evidence is incomplete.
+
 ### Standard Benchmarks (Two-Tier Rule)
 
 1. **Stage-0 / dev iteration (fast micro-probes):** Short targeted `pytest` or `scratch/` ABBA checks on `--profile express` (or `--profile cpu --pausable` for pure CPU) are encouraged for rapid go/no-go signal before taking longer queue slots.

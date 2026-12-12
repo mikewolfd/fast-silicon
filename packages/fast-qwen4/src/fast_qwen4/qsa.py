@@ -11,6 +11,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from fast_shared._codec_trace import trace_selection
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
 from fast_shared.hw_check import detect_apple10_d256_force_fused
 from fast_shared.kv_quant import (
@@ -2919,6 +2920,7 @@ class Qwen4SparseAttention(nn.Module):
                 )
             ):
                 assert cache._indexer_32b is not None
+                trace_selection(self.indexer, cache, packed=True)
                 selection = self.indexer.select_32b(
                     iq,
                     cache._indexer_32b,
@@ -2933,6 +2935,7 @@ class Qwen4SparseAttention(nn.Module):
                     if cache.pooled_keys.shape[1] >= complete
                     else cache._ensure_pooled_bf16(self.indexer)
                 )
+                trace_selection(self.indexer, cache, packed=False)
                 selection = self.indexer.select(
                     iq,
                     pooled_bank[:, :complete],
@@ -3248,6 +3251,7 @@ class Qwen4SparseAttention(nn.Module):
                     )
                 ):
                     assert cache._indexer_32b is not None
+                    trace_selection(self.indexer, cache, packed=True)
                     selection = self.indexer.select_32b(
                         iq,
                         cache._indexer_32b,
@@ -3265,6 +3269,7 @@ class Qwen4SparseAttention(nn.Module):
                         else cache._ensure_pooled_bf16(self.indexer)
                     )
                     pooled_all = cache._select_rows(pooled_bank, slot_tuple, comp_end)
+                    trace_selection(self.indexer, cache, packed=False)
                     selection = self.indexer.select(
                         iq, pooled_all, positions, ends_all, slot_pad_arr, end_last
                     )
@@ -3349,6 +3354,7 @@ class Qwen4SparseAttention(nn.Module):
                             )
                         ):
                             assert cache._indexer_32b is not None
+                            trace_selection(self.indexer, cache, packed=True)
                             sel_j = self.indexer.select_32b(
                                 iq_j,
                                 cache._indexer_32b,
@@ -3366,6 +3372,7 @@ class Qwen4SparseAttention(nn.Module):
                                 else cache._ensure_pooled_bf16(self.indexer)
                             )
                             pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
+                            trace_selection(self.indexer, cache, packed=False)
                             sel_j = self.indexer.select(
                                 iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
                             )
@@ -3639,6 +3646,7 @@ class Qwen4SparseAttention(nn.Module):
                 else:
                     pool_all = pool_pre
                 tot_ends = sub_ends + pre_len
+                trace_selection(self.indexer, cache, packed=False)
                 sel_all = self.indexer.select(
                     sub_iq, pool_all, sub_pos, tot_ends, sub_pad, pre_len + sub_key_len
                 )
@@ -3725,6 +3733,7 @@ class Qwen4SparseAttention(nn.Module):
                 )
             ):
                 assert cache._indexer_32b is not None
+                trace_selection(self.indexer, cache, packed=True)
                 selection = self.indexer.select_32b(
                     sub_iq,
                     cache._indexer_32b,
@@ -3747,6 +3756,7 @@ class Qwen4SparseAttention(nn.Module):
                         sub_complete,
                     )
                 )
+                trace_selection(self.indexer, cache, packed=False)
                 selection = self.indexer.select(
                     sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
                 )

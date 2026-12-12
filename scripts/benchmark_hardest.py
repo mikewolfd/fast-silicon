@@ -62,6 +62,8 @@ for _pkg_src in (
     if _pkg_src.is_dir() and str(_pkg_src) not in sys.path:
         sys.path.insert(0, str(_pkg_src))
 
+from bench_lib import strict  # noqa: E402 - depends on the local script path above
+from bench_lib.supervised import run_extra_process  # noqa: E402 - imports fast_shared
 from bench_lib.compare import (  # type: ignore[import-not-found]
     _compare_record_key as _record_key,
     compare_gauntlet_reports,
@@ -1212,6 +1214,8 @@ def _run_outcome_package_subprocess(
                 target_pkgs.append(pub_p)
 
     worker_args = argparse.Namespace(
+        qualify=getattr(args, "qualify", False),
+        lock_path=getattr(args, "lock_path", None),
         tier="tier1",
         lockfile=getattr(args, "lockfile", None),
         cache_dir=getattr(args, "cache_dir", None),
@@ -1251,6 +1255,10 @@ def _run_outcome_package_subprocess(
 
     for pn in target_pkgs:
         worker_py = _worker_python_for(pn)
+        if worker_args.qualify:
+            out.extend(_bo._strict_pair(worker_args, pn, worker_py, extra_flags, abba_arms,
+                                        args.strict_run, args.arm_override, args.abba_rounds))
+            continue
         if len(abba_arms) >= 2:
             (lbl_a, fl_a), (lbl_b, fl_b) = abba_arms[0], abba_arms[1]
             eff_fl_a = _merge_extra_flags(extra_flags, fl_a)
@@ -1324,7 +1332,7 @@ def _run_extra_script_leg(
         env["FAST_SILICON_GPU_LOCK_HELD"] = "1"
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
+        proc = run_extra_process(
             cmd,
             cwd=str(_REPO_ROOT),
             env=env,
@@ -1336,12 +1344,16 @@ def _run_extra_script_leg(
         raw_out = (proc.stdout or "").strip()
         raw_err = (proc.stderr or "").strip()
         summary = ""
+        acceptance = None
+        receipt = None
         if raw_out.startswith("{") and raw_out.endswith("}"):
             try:
                 parsed = json.loads(raw_out)
                 if isinstance(parsed, Mapping):
+                    receipt = dict(parsed)
                     acc = parsed.get("acceptance")
                     if isinstance(acc, Mapping):
+                        acceptance = dict(acc)
                         failed_keys = [str(k) for k, v in acc.items() if not v]
                         if failed_keys:
                             summary = f"failed_acceptance={','.join(failed_keys)}"[:200]
@@ -1360,6 +1372,8 @@ def _run_extra_script_leg(
             "returncode": proc.returncode,
             "wall_sec": round(wall, 2),
             "summary": summary,
+            "acceptance": acceptance,
+            "receipt": receipt,
         }
     except subprocess.TimeoutExpired:
         return {
@@ -1498,6 +1512,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run ONLY the stock MLX-optimized non-harness HF baseline models across the entire selected profile (0 fast-* packages)",
     )
     p.add_argument("--include-public-baselines", action="store_true", help="Also run all matching public baselines (stock MLX + Apple CoreAI + CoreML + Apple Vision)")
+    strict.options(p)
     p.add_argument("--abba-compare", nargs="+", default=None, help="Two 'label:flags' arms for interleaved ABBA on the hardest slice")
     p.add_argument("--abba-rounds", type=int, default=2)
     p.add_argument("--extra-args", default="", help="Additional worker flags forwarded to every outcome package")
@@ -1563,7 +1578,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    strict.validate_mode(parser, args)
+    args.extra_args = strict.shared_flags(args)
+    if args.qualify:
+        if args.compare_only:
+            return strict.replay(args, args.compare_only)
+        if args.rebuild_manifest or _raw_profile_from_args(args) in ("dev-loop", "showcase"):
+            return strict.blocked("qualification requires paired outcome workers")
+        try:
+            return _main(args)
+        except (ValueError, OSError) as exc:
+            return strict.blocked(str(exc))
+    return _main(args)
 
+
+def _main(args: argparse.Namespace) -> int:
     if args.rebuild_manifest:
         manifest, out_path = write_hardest_manifest(
             _REPO_ROOT,
@@ -1598,6 +1627,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.compare_only:
         base_doc = json.loads(Path(args.compare_only[0]).read_text(encoding="utf-8"))
         cand_doc = json.loads(Path(args.compare_only[1]).read_text(encoding="utf-8"))
+        if any("qualification_manifest" in doc for doc in (base_doc, cand_doc)):
+            return strict.blocked("codec reports require --qualify and --qualification-manifest")
+        if any("expected_manifest" in doc for doc in (base_doc, cand_doc)):
+            return strict.blocked("use benchmark_outcomes compare to verify workload reports")
         comps = compare_gauntlet_reports(
             base_doc,
             cand_doc,
@@ -1649,7 +1682,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_profile = _raw_profile_from_args(args)
     mlx_free_mode = raw_profile in ("dev-loop", "showcase") or bool(getattr(args, "only_cpu", False))
     env_meta: dict[str, Any] = {}
-    if mlx_free_mode:
+    if args.qualify:
+        env_meta = strict.host_metadata()
+        host_mem = float(env_meta["mem_gb"])
+    elif mlx_free_mode:
         host_mem = float(host_phys_memory_gib(default=0.0))
         if args.dry_run or bool(getattr(args, "only_cpu", False)):
             env_meta = _collect_env_telemetry_no_mlx(public_python=eff_public_python)
@@ -1660,6 +1696,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_mem = float(env_meta.get("mem_gb") or 0.0)
     quiescence = check_system_quiescence()
     plan = _resolve_plan(args, manifest, host_mem)
+
+    run = None
+    if args.qualify:
+        if plan["include_cpu_vpack"] or not plan["outcome_packages"]:
+            return strict.blocked("qualification requires paired outcome workers")
+        extras = [strict.GATE] if plan["include_qwen4_gate"] else []
+        if plan["capability_suites"]:
+            extras.append("capabilities:" + ",".join(plan["capability_suites"]))
+        run = args.strict_run = strict.Run(args, extras, env_meta)
 
     if args.dry_run:
         out = {
@@ -1895,7 +1940,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_queue=use_queue,
         )
         try:
-            with lock_ctx as lock_info:
+            with lock_ctx as lock_info, strict.pressure.window(run is not None) as pressure_window:
                 if use_queue and not args.allow_contended:
                     post_q = check_system_quiescence()
                     if post_q:
@@ -1981,6 +2026,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ):
                             q4_ran_cat6 = True
                     results.extend(recs)
+                    if run and run.stopped:
+                        break
                     _log_live(recs)
 
                 # Standalone GenRM leg: skip when fast-decision-models already ran genrm (default --backend all or genrm).
@@ -1989,7 +2036,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "fast-decision-models" in pkgs
                     and requested_backend in (None, "all", "genrm")
                 )
-                if plan.get("include_genrm") and not already_ran_genrm:
+                if plan.get("include_genrm") and not already_ran_genrm and not (run and run.stopped):
                     if cooldown > 0.0:
                         time.sleep(cooldown)
                     print(
@@ -2017,6 +2064,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Each suite runs in its own isolated subprocess so 35B `mtp` stays swap-free on <36 GB hosts.
                 if plan.get("qwen4_rung2_suites") and _QWEN4_RUNG2_MANIFEST.is_file():
                     for q4_suite in plan["qwen4_rung2_suites"]:
+                        if run and run.stopped:
+                            break
+                        if run and q4_suite in run.non_comparable:
+                            continue
                         if q4_suite == "gdn" and q4_ran_cat6:
                             continue  # Cat 6 8K/16K NoLiMa+MQAR already ran on fast-qwen4
                         if cooldown > 0.0:
@@ -2032,7 +2083,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                         q4_recs = _run_outcome_package_subprocess(
                             pkg_name="fast-qwen4",
-                            slice_flag="default",
+                            slice_flag=plan["slice_flag"] if run else "default",
                             manifest_path=manifest_path,
                             extra_flags=q4_flags,
                             args=args,
@@ -2042,18 +2093,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                         results.extend(q4_recs)
                         _log_live(q4_recs)
 
-                if plan["include_qwen4_gate"] and _QWEN4_GATE_SCRIPT.exists():
+                if plan["include_qwen4_gate"] and _QWEN4_GATE_SCRIPT.exists() and not (run and run.stopped):
+                    if run:
+                        run.begin_extra(strict.GATE)
                     print("[extra] Running fast-qwen4 hardware gate...", file=sys.stderr, flush=True)
                     extra_suites.append(
                         _run_extra_script_leg(
                             "qwen4-hw-gate",
-                            [str(args.python), str(_QWEN4_GATE_SCRIPT)],
+                            strict.gate_command(args.python, _QWEN4_GATE_SCRIPT, run),
                             timeout_sec=int(args.timeout_sec),
                         )
                     )
 
-                if plan["capability_suites"] and _CAPABILITIES_SCRIPT.exists():
+                    if run:
+                        run.end_extra(extra_suites[-1])
+
+                if plan["capability_suites"] and _CAPABILITIES_SCRIPT.exists() and not (run and run.stopped):
                     suites_arg = ",".join(plan["capability_suites"])
+                    if run:
+                        run.begin_extra(f"capabilities:{suites_arg}")
                     print(f"[extra] Running benchmark_capabilities.py ({suites_arg})...", file=sys.stderr, flush=True)
                     cap_cmd = [
                         str(args.python),
@@ -2073,12 +2131,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                             timeout_sec=int(args.timeout_sec) * 2,
                         )
                     )
+                    if run:
+                        run.end_extra(extra_suites[-1])
         except InsufficientUmaHeadroomError as exc:
             print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
             return 2
 
     total_wall = time.perf_counter() - t_all0
     quiescence_end = check_system_quiescence()
+
+    if run:
+        return run.finish({
+            "pressure_window": pressure_window,
+            "profile": plan["profile"], "dataset_lock_sha256": lock_sha,
+            "gauntlet_manifest_sha256": plan["manifest_sha256"],
+            "quiescence_warnings_start": quiescence, "quiescence_warnings_end": quiescence_end,
+            "lock_swap_window": dict(lock_info) if isinstance(lock_info, Mapping) else None,
+            "results": results, "extra_suites": extra_suites,
+        })
 
     combined_for_stock = list(results)
     if baseline_doc is not None:

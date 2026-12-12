@@ -2198,23 +2198,162 @@ def _extract_marked_json(text: str, markers: Sequence[str]) -> Any | None:
     return None
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _orphan_candidates() -> set[int]:
+    # Limit ownership checks to newly reparented workers, including sessions
+    # created and orphaned between two observations of the coordinator.
+    if sys.platform == "darwin":
+        from fast_worker.placement import _list_darwin_child_pids
+
+        return set(_list_darwin_child_pids(1))
+    if sys.platform.startswith("linux"):
+        from fast_worker.placement import _snapshot_procfs_pid_tree
+
+        children, _, _ = _snapshot_procfs_pid_tree()
+        return set(children.get(1, ()))
+    return set()
+
+
+def _owned_group(pid: int, tag: bytes) -> int | None:
+    """A tagged member can outlive its group leader. Check its actual group twice."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if pid <= 1 or pid == os.getpid():
+            return None
+        pgid = os.getpgid(pid)
+        if pgid <= 1 or pgid == os.getpgrp():
+            return None
+        if sys.platform == "darwin":
+            # CTL_KERN, KERN_PROCARGS2. Only test for our own marker, never
+            # decode, log or persist any process arguments or environment.
+            mib = (ctypes.c_int * 3)(1, 49, pid)
+            size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+            buf = ctypes.create_string_buffer(size.value)
+            if ctypes.CDLL(None).sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return None
+            tagged = tag in buf.raw[:size.value]
+        elif sys.platform.startswith("linux"):
+            tagged = tag in b"\0" + Path(f"/proc/{pid}/environ").read_bytes()
+        else:
+            return None
+        return pgid if tagged and os.getpgid(pid) == pgid else None
+    except OSError:
+        return None
+
+
+@contextmanager
+def _defer_worker_cancellation() -> Iterator[list[int]]:
+    """Do not die between Popen and registration, or interrupt synchronous cleanup."""
+    pending: list[int] = []
+    saved = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            saved[sig] = signal.signal(sig, lambda number, frame: pending.append(number))
     try:
-        rem_out, rem_err = proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
+        yield pending
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+        if pending:
+            if pending[0] == signal.SIGINT:
+                raise KeyboardInterrupt
+            raise SystemExit(128 + pending[0])
+
+
+def run_supervised_process(
+    cmd: Sequence[str], *, timeout: float, cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None, input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Own a fresh process group through lock release, even across nested setsid()."""
+    try:
+        from fast_worker.executor import _force_kill_and_reap_pgid
+        from fast_worker.placement import list_descendant_tree, list_pgid_pids
+    except ModuleNotFoundError as exc:
+        if exc.name != "fast_worker":
+            raise
+        # A standalone fast-shared installation has no scheduler dependency.
+        _force_kill_and_reap_pgid = None
+
+    token = "FAST_BENCH_OWNER_" + os.urandom(16).hex()
+    tag = f"\0{token}=1\0".encode()
+    child_env = {**(env if env is not None else os.environ), token: "1"}
+    previous = _orphan_candidates() if _force_kill_and_reap_pgid else set()
+    with _defer_worker_cancellation() as cancelled:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=child_env, text=True, start_new_session=True,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        groups: set[int] = set()
+        deadline = time.monotonic() + timeout
+        timed_out = None
+        stdout = stderr = ""
         try:
-            proc.kill()
-        except OSError:
-            pass
-        rem_out, rem_err = "", ""
-    return _coerce_subprocess_text(rem_out), _coerce_subprocess_text(rem_err)
+            while not cancelled:
+                try:
+                    remaining = max(0, deadline - time.monotonic())
+                    kwargs = {"input": input_text} if input_text is not None else {}
+                    stdout, stderr = proc.communicate(timeout=min(remaining, 0.25), **kwargs)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    input_text = None  # communicate resumes the original input after timeout
+                    if time.monotonic() >= deadline or proc.poll() is not None:
+                        exc.timeout = timeout
+                        timed_out = exc
+                        raise
+                    if _force_kill_and_reap_pgid:
+                        _, current = list_descendant_tree(proc.pid, proc.pid)
+                        groups.update(g for g in current if g != proc.pid)
+        finally:
+            try:
+                if proc.returncode is not None:
+                    # communicate() reaped the leader. Never signal a recycled
+                    # group ID, even when a stale snapshot still names it.
+                    try:
+                        os.getpgid(proc.pid)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise RuntimeError("benchmark coordinator PID was reused")
+                if _force_kill_and_reap_pgid:
+                    candidates = _orphan_candidates() - previous
+                    for group in groups:
+                        candidates.update(list_pgid_pids(group))
+                    owned: set[int] = set()
+                    for pid in candidates:
+                        group = _owned_group(pid, tag)
+                        if group is None or group in owned:
+                            continue
+                        # The original coordinator may already be gone. Follow
+                        # the orphan's own tree before killing any of its peers.
+                        owned.add(group)
+                        members, _ = list_descendant_tree(pid, group)
+                        for member in members:
+                            if member != pid and (child_group := _owned_group(member, tag)) is not None:
+                                owned.add(child_group)
+                    if proc.returncode is None or owned or list_pgid_pids(proc.pid):
+                        _force_kill_and_reap_pgid(proc, proc.pid, extra_pgids=owned, wait_sec=3)
+                        if proc.poll() is None or any(list_pgid_pids(g) for g in {*owned, proc.pid}):
+                            raise RuntimeError("benchmark worker teardown could not be verified")
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=3)
+                if timed_out is not None:
+                    # A deadline can interrupt communicate before it reads the
+                    # final diagnostics. A retry returns the full buffers, so
+                    # replace the partial capture instead of appending to it.
+                    try:
+                        timed_out.output, timed_out.stderr = proc.communicate(timeout=0.25)
+                    except (subprocess.TimeoutExpired, OSError, ValueError):
+                        pass  # Preserve the original capture and timeout.
+            finally:
+                if timed_out is not None:
+                    timed_out.returncode = proc.returncode
+                for stream in (getattr(proc, name, None) for name in ("stdin", "stdout", "stderr")):
+                    if stream is not None:
+                        stream.close()
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def run_isolated_json_worker(
@@ -2232,8 +2371,8 @@ def run_isolated_json_worker(
 ) -> dict[str, Any]:
     """Run an isolated worker subprocess and extract its structured JSON result.
 
-    Launches in a fresh session (``start_new_session=True``), kills the full
-    process group with ``os.killpg(..., SIGKILL)`` on timeout, supports atomic
+    Launches in a fresh session (``start_new_session=True``), supervises
+    nested workers through exit or cancellation, and supports atomic
     ``--worker-out-file`` output with substring marker fallback, handles
     ``EXIT_SKIP == 3`` cleanly, and returns a 20-line stderr tail on exit.
     """
@@ -2259,24 +2398,15 @@ def run_isolated_json_worker(
             worker_cmd.extend([worker_out_arg, str(out_path)])
 
     try:
-        proc = subprocess.Popen(
-            worker_cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=eff_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
         try:
-            out_s, err_s = proc.communicate(timeout=float(timeout_sec))
+            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec))
+            out_s, err_s = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            rem_out, rem_err = _kill_process_group(proc)
-            full_out = _coerce_subprocess_text(exc.stdout) + rem_out
-            full_err = _coerce_subprocess_text(exc.stderr) + rem_err
+            full_out = _coerce_subprocess_text(exc.stdout)
+            full_err = _coerce_subprocess_text(exc.stderr)
             return {
                 "status": "timeout",
-                "returncode": proc.returncode,
+                "returncode": getattr(exc, "returncode", None),
                 "payload": None,
                 "source": None,
                 "timed_out": True,
@@ -2375,21 +2505,26 @@ def summarize_cold_warm_latencies(
     }
 
 
-def read_host_swap_used_mib() -> float:
-    """Return current macOS host swap usage in MiB via `sysctl -n vm.swapusage` (`0.0` off-macOS)."""
+def sample_host_swap_used_mib() -> float | None:
+    """Return current macOS swap usage in MiB, preserving missing measurements."""
     if platform.system() != "Darwin":
-        return 0.0
+        return None
     try:
         out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
-        return 0.0
-    m = re.search(r"used\s*=\s*([0-9.]+)\s*([KMGTP]?)", out, re.IGNORECASE)
+        return None
+    m = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", out, re.IGNORECASE)
     if not m:
-        return 0.0
+        return None
     val = float(m.group(1))
     unit = m.group(2).upper()
     scale = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}.get(unit, 1.0)
     return round(val * scale, 2)
+
+
+def read_host_swap_used_mib() -> float:
+    """Retain the legacy zero fallback for callers outside strict qualification."""
+    return sample_host_swap_used_mib() or 0.0
 
 
 class InsufficientUmaHeadroomError(RuntimeError):
@@ -3250,6 +3385,7 @@ __all__ = [
     "resolve_package_home",
     "restore_wired_limit",
     "run_isolated_json_worker",
+    "run_supervised_process",
     "summarize_cold_warm_latencies",
     "wired_limit",
     "write_worker_json",

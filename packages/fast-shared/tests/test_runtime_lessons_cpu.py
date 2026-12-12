@@ -762,6 +762,8 @@ def test_mach_host_memory_sampling_and_estimate_arithmetic_cpu(monkeypatch: pyte
     assert snap.page_size_bytes > 0
     if sys.platform == "darwin":
         assert snap.source == "mach_host_statistics64"
+        assert 0 < snap.wired_bytes <= snap.host_mem_bytes
+        assert snap.wired_bytes % snap.page_size_bytes == 0
         assert snap.host_mem_bytes > 0
         assert snap.available_bytes > 0
         assert snap.healthy_bytes > 0

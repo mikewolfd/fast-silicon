@@ -1,0 +1,212 @@
+[
+  {
+    "diagnostic_only": true,
+    "batch": 1,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "b455be182aee59301eff99aecf9240bc765baafc8e2359c56150aa2b8a7a8ba2"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "d8223c7a641649314c7b5b2f03efd647a9eb27542ea05418e82d3617810e573e"
+      }
+    },
+    "sha256": "10ae76a0834d44a70954987a272ed79f81b8fcabf6fdfb73f90215c69e65450b"
+  },
+  {
+    "diagnostic_only": true,
+    "batch": 2,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "8a76dd89fe6284a2ae418a28c7076da76e1c7ebc1f1daccfa74ef7b513abf04f"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "6d36e16e1d6e7b5a2b28124fbdce03bf628c2f5c206dfaa293cf956a1ec880a3"
+      }
+    },
+    "sha256": "7037a6bb256c5361a3a438e4b275d6fb103e7ce372cc1f3df3f67e33bcf58a41"
+  },
+  {
+    "diagnostic_only": true,
+    "batch": 4,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "a70a8038fba6bca908e9fd09c059faecf19baedfe1195472bf30d60ca5de5ebc"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "4a00d6e92ea7bdbede213e821754c7893dfe0b89eb87b7389898315543919208"
+      }
+    },
+    "sha256": "187e1461b13e0ffde1e5db10bcc882133fcff600c1914177db3a442804919a84"
+  },
+  {
+    "diagnostic_only": true,
+    "batch": 6,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "2cd1d968f1745b81444d73b7db12680cfca2a3deb40da675ccf264b68b702790"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "13b2ce653f1be077fb98b04d3b70def4ed872e885a26838082021e8d7fab2b18"
+      }
+    },
+    "sha256": "78e4b0c5f153ce8ff7387ecaf89ce57d46bff921adeeeffac761d4d0616f7113"
+  },
+  {
+    "diagnostic_only": true,
+    "batch": 8,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "08b81035b26cc244b22ae2be67db13bc76f2342af78e1adaeb55fc882cc9d6ad"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "d4a635ca7a92e3dd7acc263a7bae0d96bb343608e42c943264b96d1af6052160"
+      }
+    },
+    "sha256": "0d9ebd363a22ab4beb199452003308af9eabce755b2665ed55b949826ac0506a"
+  },
+  {
+    "diagnostic_only": true,
+    "batch": 16,
+    "ids": [
+      "cents",
+      "scope",
+      "growth_explain",
+      "time_conflict",
+      "refund",
+      "scope_conflict",
+      "growth_run",
+      "room_explain",
+      "amount_unknown",
+      "network_only",
+      "growth_missing",
+      "room_noon",
+      "payment_explain",
+      "scope_explain",
+      "already_cents",
+      "already_dollars"
+    ],
+    "cases_sha256": "b88eb019dd510dfb6bfb102421155d2a462282557906968a67ce8501d7226f49",
+    "policy_sha256": "b4db6609bc45e38a43949d58cdbfadd89b3254cb47c2f1e347bec8416b03792a",
+    "arms": {
+      "original": {
+        "request_digest": "548b6068cbd1be36c2eb11dee0feaa5e9add257de705779f762c30d8bdcbc7b6",
+        "settings_sha256": "968f7b9acf4c709ef151fffbc034c4c22773b60b746e7b068cb696fa28fc2a39"
+      },
+      "checked": {
+        "request_digest": "c34aa8413a0929e4aa329096bfe639369c869f7e3ec2d81699d67bc996199cab",
+        "settings_sha256": "5fb58ba18ab801b56e308cbc3f5d653b6bb8944c257859a2f4640558bd1f546e"
+      }
+    },
+    "sha256": "9af2fecc93bbe086137a8a0fa816ab9f101d30b97e0db4f1b712a5a566a709cf"
+  }
+]

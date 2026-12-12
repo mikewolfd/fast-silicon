@@ -40,6 +40,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ._codec_trace import trace_dispatch
 from .e8_lattice import (
     e8_build_sorted_tiles,
     fused_swiglu_fwht64,
@@ -3503,6 +3504,7 @@ def gather_qmm_l5(
         )
 
     if not _metal_active():
+        trace_dispatch(fused, "l5", "cpu", "gather")
         out_flat = _gather_qmm_l5_cpu(
             x_2d,
             fused_3d,
@@ -3540,6 +3542,7 @@ def gather_qmm_l5(
     n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
+    trace_dispatch(fused, "l5", "metal", "direct")
     (out_flat,) = kern(
         inputs=[x_2d, fused_3d, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -6272,6 +6275,7 @@ def gather_qmm_l5_grouped(
     if not _metal_active():
         if backend not in VALID_L5_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
+        trace_dispatch(fused, "l5", "cpu", "gather")
         out_flat = _gather_qmm_l5_cpu(
             x_2d,
             fused_3d,
@@ -6389,6 +6393,7 @@ def gather_qmm_l5_grouped(
     params = _get_u32_params(n_dim, k_dim, m_tasks)
 
     if mode == "sparse":
+        trace_dispatch(fused, "l5", "metal", "sparse")
         if use_sparse_lut:
             rn = _l5_sparse_lut_rn(eff_bt)
             rows_per_tg = 4 * 8 * rn
@@ -6413,6 +6418,7 @@ def gather_qmm_l5_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
+        trace_dispatch(fused, "l5", "nax", "grouped")
         plan = _select_l5_nax_grouped_plan(eff_bt)
         threads = plan.num_sgs * 32
         n_tgs = (n_dim + plan.bn - 1) // plan.bn
@@ -6440,6 +6446,7 @@ def gather_qmm_l5_grouped(
             output_dtypes=[x_2d.dtype],
         )
     else:
+        trace_dispatch(fused, "l5", "simdgroup", "grouped")
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_l5_mma_kernel(

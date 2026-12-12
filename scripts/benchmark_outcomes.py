@@ -35,6 +35,11 @@ import urllib.request
 
 import numpy as np
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_lib import strict
+from bench_lib.observations import TOOL_CHECK, case_identity, critical_cases, load_checked_qwen4, record_peaks
+
 from fast_shared.bench import (
     DeviceMemoryGuard,
     DEFAULT_M5_GPU_LOCK_PATH,
@@ -145,6 +150,11 @@ from fast_shared.outcome_eval import (
     stratified_sha256_sample,)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+from bench_lib.compare import compare_record_key as _compare_record_key  # noqa: E402
+from bench_lib.workloads import ARMS, ID_FIELDS, PAIR_FIELDS, coverage_errors, validate_manifest  # noqa: E402
+
 _INITIAL_LOCK_PATH = str(resolve_default_gpu_lock_path(env={}))
 _LOCK_PATH = _INITIAL_LOCK_PATH
 _WORKER_MARKER = "__OUTCOME_WORKER_JSON__="
@@ -508,6 +518,8 @@ def _memory_4bucket_dict(probe: FourBucketMemoryProbe) -> dict[str, float]:
     vm = snap["task_vm_info"]
     mf = snap["mapped_files"]
     return {
+        "peak_combined_with_model_mapped_bytes": snap.get("peak_combined_with_model_mapped_bytes"),
+        "mapped_available": mf.get("available"),
         "mlx_peak_gb": _mx_peak_gb(),
         "phys_footprint_gb": round(float(fp["phys_footprint_gb"]), 4),
         "peak_footprint_gb": round(float(fp["peak_footprint_gb"]), 4),
@@ -644,16 +656,32 @@ def _build_record(
     memory_4bucket_gb: Mapping[str, float],
     sub_benchmarks: Mapping[str, Any],
     host_mem_gb: float,
+    qualify: bool = False,
 ) -> dict[str, Any]:
+    # A loop-trimmed OCR prefix can have a legacy finish reason of "stop".
+    # Keep that reason alongside completeness and award no credit to incomplete pages.
+    complete = diagnostics.get("per_item_complete")
+    if complete and any(c is False for c in complete):
+        valid_flags = [v and c is not False for v, c in zip(valid_flags, complete, strict=True)]
     summary = compute_outcome_metrics(valid_flags, item_scores, max(wall_sec, 1e-6))
     rec = summary.to_dict()
 
     eff_vec = compute_effective_item_scores(valid_flags, item_scores)
+    # The legacy gate compares rounded GB to nominal GiB. Strict workers
+    # check the device guard here and use raw bytes for the physical limit.
+    # The parent also applies the frozen job limit after engine teardown.
     mem_ok, _, _, mem_reasons = evaluate_memory_gate(
         memory_4bucket_gb,
-        host_mem_gb=host_mem_gb,
+        host_mem_gb=None if qualify else host_mem_gb,
         device_guard_tripped=bool(diagnostics.get("device_guard_tripped", False)),
     )
+    if qualify:
+        from fast_shared.hw_check import host_phys_memory_bytes
+
+        capacity = host_phys_memory_bytes(default=0)
+        peak = memory_4bucket_gb.get("peak_combined_with_model_mapped_bytes")
+        if not isinstance(peak, int) or isinstance(peak, bool) or not 0 < peak <= capacity * 80 // 100:
+            mem_reasons.append("missing or excessive exact host peak")
     coverage_errors = retrieval_coverage_errors({"category": category, **rec, "sub_benchmarks": sub_benchmarks})
     if category == 1:
         rec["retrieval_coverage_status"] = "INCOMPLETE" if coverage_errors else "COMPLETE"
@@ -681,6 +709,7 @@ def _build_record(
         "memory_4bucket_gb": dict(memory_4bucket_gb),
         "sub_benchmarks": dict(sub_benchmarks),
         "per_item_effective_scores": [round(float(x), 6) for x in eff_vec.tolist()],
+        "per_item_valid": [bool(x) for x in valid_flags],
         "gate_verdict": verdict,
         "gate_reasons": reasons,
         "status": "ok",
@@ -707,13 +736,15 @@ def _resolve_ocr_max_tokens(pkg_name: str, extra: argparse.Namespace) -> int:
     return 8192 if pkg_name == "fast-ocr" else 4096
 
 
-def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(add_help=False)
+def _extra_parser(*, qualify: bool = False) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=not qualify)
+    strict.codec_flags(p)
     p.add_argument("--mode", default=None)
     p.add_argument("--ane-profile", default=None)
     p.add_argument("--ane-variant", default="fp16")
     p.add_argument("--kv-i8", dest="kv_i8", action="store_true", default=None)
     p.add_argument("--no-kv-i8", action="store_true", default=False)
+    p.add_argument("--indexer-mode", choices=("auto", "bf16", "rb2_112_32b", "composed_jensen_32b"))
     p.add_argument("--kv-mode", choices=("auto", "bf16", "q8", "q4_quarot"), default=None)
     p.add_argument("--qwen-rolling", choices=("auto", "on", "off"), default=None, help="fast-qwen3 generate_batch(rolling=...)")
     # fast-qwen4 Rung 2 worker flags
@@ -827,8 +858,59 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--visual-chunks", type=int, default=8)
     p.add_argument("--no-visual-crop-margins", action="store_true", default=False)
     p.add_argument("--grid-bucket-step", type=int, default=None)
-    ns, _ = p.parse_known_args(list(extra_args))
-    return ns
+    return p
+
+
+def _parse_extra_flags(extra_args: Sequence[str], *, qualify: bool = False, strict: bool = False) -> argparse.Namespace:
+    parser = _extra_parser(qualify=qualify or strict)
+    if qualify:
+        return parser.parse_args(list(extra_args))
+    options, unknown = parser.parse_known_args(list(extra_args))
+    if strict and unknown:
+        raise ValueError(f"unknown workload arguments: {unknown!r}")
+    return options
+
+
+def _check_codec_package(pkg: str, extra: argparse.Namespace) -> None:
+    allowed = strict.CODEC_DIRS if pkg == "fast-qwen4" else ("l5_dir",) if pkg in ("fast-gemma4", "fast-qwen3") else ()
+    if any(getattr(extra, k, None) is not None for k in set(strict.CODEC_DIRS) - set(allowed)):
+        raise ValueError(f"weight codec flags unsupported for {pkg}")
+
+
+def _paired_flags(shared: str, arms: list[tuple[str, str]], overrides: list[str]) -> dict[str, str]:
+    """Merge only declared overrides. Detect opposite switches as the same setting."""
+    if len(arms) != 2 or len({label for label, _ in arms if label}) != 2:
+        raise ValueError("qualification requires two distinct nonempty arm labels")
+    parser = _extra_parser(qualify=True)
+
+    def parse(raw: str) -> dict[str, list[str]]:
+        tokens = shlex.split(raw)
+        try:
+            parser.parse_args(tokens)
+        except SystemExit as exc:
+            raise ValueError("invalid or unknown worker flag") from exc
+        flags = {}
+        for tok in tokens:
+            if tok.startswith("--"):
+                name = tok.partition("=")[0].removeprefix("--").removeprefix("no-")
+                if name in flags:
+                    raise ValueError(f"duplicate/conflicting worker flag {name}")
+                flags[name] = []
+            flags[name].append(tok)
+        return flags
+
+    common = parse(shared)
+    allowed = {k.removeprefix("--") for k in overrides}
+    if allowed - common.keys():
+        raise ValueError(f"unknown shared flag override {allowed - common.keys()}")
+    merged = {}
+    for label, raw in arms:
+        flags = parse(raw)
+        conflicts = (common.keys() & flags.keys()) - allowed
+        if conflicts:
+            raise ValueError(f"undeclared arm override {conflicts}")
+        merged[label] = shlex.join(tok for group in (common | flags).values() for tok in group)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -1133,6 +1215,7 @@ def _run_cat1_worker(
         all_valid: list[bool] = []
         all_scores: list[float] = []
         sub_reports: dict[str, Any] = {}
+        item_ids: list[str] = []
         mrl_deltas: list[float] = []
         nb_vec_cache: dict[str, tuple[list[str], Any, list[str], Any, dict[str, Any]]] = {}
 
@@ -1160,6 +1243,7 @@ def _run_cat1_worker(
             valid, scores, coverage = _retrieval_query_outcomes(q_ids, r_main, "per_query_ndcg")
             all_valid.extend(valid)
             all_scores.extend(scores)
+            item_ids.extend(f"{sub}:{qid}" for qid in q_ids)
             sub_entry: dict[str, Any] = {
                 **coverage,
                 "n_docs": r_main["n_docs"],
@@ -1190,6 +1274,7 @@ def _run_cat1_worker(
             }
             all_valid.extend(iso_valid)
             all_scores.extend(iso_scores)
+            item_ids.extend(f"legalbench_rag:{qid}" for qid in lb_q_ids)
 
         # 1C: Tier-2 LongEmbed (fast-pplx / public-pplx 4K-32K), or pinned gauntlet subsets (passkey + 2wikimqa)
         gauntlet_le_subsets = (
@@ -1309,6 +1394,7 @@ def _run_cat1_worker(
                 valid, scores, coverage = _retrieval_query_outcomes(q_ids, r_le, "per_query_ndcg")
                 all_valid.extend(valid)
                 all_scores.extend(scores)
+                item_ids.extend(f"longembed_{le_sub}:{qid}" for qid in q_ids)
                 le_entry: dict[str, Any] = {
                     **coverage,
                     "n_docs": r_le["n_docs"],
@@ -1488,6 +1574,7 @@ def _run_cat1_worker(
         daemon_telem = eng.telemetry() if hasattr(eng, "telemetry") else None
         diag: dict[str, Any] = {
             "mode": eff_mode,
+            "item_ids": item_ids,
             "nanobeir_macro_ndcg10": round(float(np.mean(nb_ndcgs)) if nb_ndcgs else 0.0, 6),
             "mrl_128_int8_mean_delta_ndcg10": round(float(np.mean(mrl_deltas)) if mrl_deltas else 0.0, 6),
             "contextual_delta_ndcg10": contextual_lift["contextual_delta_ndcg@10"] if contextual_lift else None,
@@ -2176,6 +2263,12 @@ def _run_cat2_single_backend(
         diag: dict[str, Any] = {
             "backend": backend_name,
             "experimental": is_cascade,
+            "item_ids": [
+                f"{suite}:{item['id']}" for suite, items in (
+                    ("ragtruth", rt_items), ("clinc150", cl_items),
+                    ("reward_bench_2", rb_items), ("banking77", b77_pack["items"])
+                ) for item in items if "id" in item
+            ],
             "calibrate_oof": do_oof,
             "composite_macro_score": round(headline_s, 6),
             "ragtruth_auroc": r_rt.get("auroc"),
@@ -2267,6 +2360,7 @@ def _run_cat2_reward_model(
         valid_flags=valid, item_scores=scores, wall_sec=elapsed, host_mem_gb=host_mem_gb,
         diagnostics={
             "backend": "reward-model",
+            "item_ids": [str(item["id"]) for item in items if "id" in item],
             "rewardbench2_macro_bo4": report["macro_best_of_4_acc"],
             "load_sec": round(load_sec, 6),
             "setup_refused": setup_refused,
@@ -2319,6 +2413,7 @@ def _benchmark_decision_throughput(
         valid_flags=[True] * len(scored), item_scores=[0.0] * len(scored), wall_sec=elapsed,
         diagnostics={
             "backend": backend_name, "experimental": not mixed, "throughput_only": True,
+            "item_ids": [q["id"] for q in questions],
             "n_questions": len(scored), "questions_per_second": len(scored) / max(elapsed, 1e-9),
             "device_guard_tripped": refusal is not None,
         },
@@ -2342,6 +2437,10 @@ def _format_mmlu_prompt(item: Mapping[str, Any]) -> str:
 
 def _format_math_prompt(item: Mapping[str, Any]) -> str:
     return f"Solve the following math problem step by step and put your final answer inside \\boxed{{}}.\n\n{item['problem']}"
+
+
+EXTRACTION_SYSTEM = "Extract fields strictly from the document as compact JSON matching the schema."
+TOOL_SYSTEM = "Select matching tool calls or return empty tool_calls if none apply. Output raw JSON only."
 
 
 def _format_liquidai_prompt(item: Mapping[str, Any]) -> str:
@@ -2763,6 +2862,17 @@ def _build_qwen4_engine_kwargs(
         q4_kw["fp32_router"] = bool(extra.fp32_router)
     if getattr(extra, "kv_mode", None) is not None and _callable_accepts_kwarg(engine_cls.__init__, "kv_mode"):
         q4_kw["kv_mode"] = str(extra.kv_mode)
+    if getattr(extra, "indexer_mode", None) is not None:
+        q4_kw["indexer_mode"] = extra.indexer_mode
+    for name in strict.CODEC_DIRS:
+        directory = getattr(extra, name, None)
+        if directory is not None:
+            if not _callable_accepts_kwarg(engine_cls.__init__, name):
+                raise ValueError(f"engine does not support {name}")
+            path = Path(directory).expanduser()
+            if not path.is_dir():
+                raise FileNotFoundError(f"Missing {name} directory {path}")
+            q4_kw[name] = path
     return q4_kw, eff_gdn
 
 
@@ -2841,6 +2951,7 @@ def _run_qwen4_special_suite_worker(
     model_dirs, resolved_model, resolved_ple = _resolve_qwen4_model_dirs(
         extra, home, local_files_only=local_files_only
     )
+    model_dirs.extend(Path(v).resolve() for k in strict.CODEC_DIRS if (v := getattr(extra, k, None)))
     probe = FourBucketMemoryProbe(model_directories=model_dirs or None)
     guard = DeviceMemoryGuard()
     batch_sz = int(extra.batch_size) if extra.batch_size is not None else 1
@@ -2855,7 +2966,7 @@ def _run_qwen4_special_suite_worker(
     )
 
     t_load0 = time.perf_counter()
-    eng = FastQwen4Engine(**q4_kw)
+    eng, installed_overlays = load_checked_qwen4(FastQwen4Engine, q4_kw)
     cold_load_sec = round(time.perf_counter() - t_load0, 4)
     eff_gdn = str(getattr(eng, "gdn_state_mode", eff_gdn))
     eff_fp32_router = bool(
@@ -2896,7 +3007,6 @@ def _run_qwen4_special_suite_worker(
             else dict(c)
             for c in raw_cases
         ]
-        item_ids = [str(c["id"]) for c in cases]
         gdn_breakdown: dict[str, Any] = {}
         t_work0 = time.perf_counter()
         valid_flags: list[bool] = []
@@ -2916,142 +3026,145 @@ def _run_qwen4_special_suite_worker(
             "walker_engaged_cases": 0,
         }
 
-        if suite == "mtp":
-            if batch_sz == 1:
-                for c in cases:
-                    schema = c.get("json_schema")
-                    max_toks = int(c.get("max_tokens", 128))
-                    t_c0 = time.perf_counter()
-                    it = eng.generate(
-                        c["prompt"],
-                        json_schema=schema,
+        from contextlib import nullcontext
+        capture = eng.capture_execution() if getattr(extra, "_qualifying", False) else nullcontext()
+        with capture as execution:
+            if suite == "mtp":
+                if batch_sz == 1:
+                    for c in cases:
+                        schema = c.get("json_schema")
+                        max_toks = int(c.get("max_tokens", 128))
+                        t_c0 = time.perf_counter()
+                        it = eng.generate(
+                            c["prompt"],
+                            json_schema=schema,
+                            max_tokens=max_toks,
+                            temperature=0.0,
+                            speculative=spec_flag,
+                        )
+                        _mx_sync()
+                        dt_c = time.perf_counter() - t_c0
+                        mstats = getattr(eng, "last_mtp_stats", None) or {}
+                        total_decode_sec += float(mstats.get("decode_sec", dt_c))
+                        total_completion_tokens += int(it.completion_tokens)
+                        mtp_totals["draft_tokens"] += int(mstats.get("draft_tokens", 0) or 0)
+                        mtp_totals["verify_calls"] += int(mstats.get("verify_calls", 0) or 0)
+                        mtp_totals["accepted_tokens"] += int(mstats.get("accepted_tokens", 0) or 0)
+                        if mstats.get("walker_engaged"):
+                            mtp_totals["walker_engaged_cases"] += 1
+                        is_ok = bool(it.valid_schema) if schema is not None else bool(it.finish_reason in ("stop", "length"))
+                        valid_flags.append(is_ok)
+                        item_scores.append(1.0 if is_ok else 0.0)
+                        case_records.append(
+                            {
+                                "id": str(c["id"]),
+                                "token_ids": list(it.token_ids),
+                                "finish_reason": it.finish_reason,
+                                "valid_schema": bool(it.valid_schema) if schema is not None else None,
+                                "completion_tokens": int(it.completion_tokens),
+                                "e2e_sec": round(dt_c, 4),
+                                "mtp_stats": dict(mstats) if isinstance(mstats, Mapping) else {},
+                            }
+                        )
+                else:
+                    prompts = [c["prompt"] for c in cases]
+                    schemas = [c.get("json_schema") for c in cases]
+                    per_doc = schemas if any(s is not None for s in schemas) else None
+                    max_toks = max(int(c.get("max_tokens", 128)) for c in cases)
+                    res = eng.generate_batch(
+                        prompts,
+                        per_doc_grammars=per_doc,
                         max_tokens=max_toks,
                         temperature=0.0,
+                        batch_size=batch_sz,
                         speculative=spec_flag,
                     )
                     _mx_sync()
-                    dt_c = time.perf_counter() - t_c0
-                    mstats = getattr(eng, "last_mtp_stats", None) or {}
-                    total_decode_sec += float(mstats.get("decode_sec", dt_c))
+                    total_decode_sec = float(res.stats.get("decode_sec", 0.0) or 0.0)
+                    mtp_totals["draft_tokens"] = int(res.stats.get("mtp_draft_tokens", 0) or 0)
+                    mtp_totals["verify_calls"] = int(res.stats.get("mtp_verify_calls", 0) or 0)
+                    mtp_totals["accepted_tokens"] = int(res.stats.get("mtp_accepted_tokens", 0) or 0)
+                    for c, it in zip(cases, res.items):
+                        total_completion_tokens += int(it.completion_tokens)
+                        is_ok = bool(it.valid_schema) if c.get("json_schema") is not None else bool(it.finish_reason in ("stop", "length"))
+                        valid_flags.append(is_ok)
+                        item_scores.append(1.0 if is_ok else 0.0)
+                        case_records.append(
+                            {
+                                "id": str(c["id"]),
+                                "token_ids": list(it.token_ids),
+                                "finish_reason": it.finish_reason,
+                                "completion_tokens": int(it.completion_tokens),
+                            }
+                        )
+            elif suite == "gdn":
+                import importlib
+
+                scorer_meta = spec["scorer"]
+                scorer_mod = importlib.import_module(str(scorer_meta["module"]))
+                scorer_fn = getattr(scorer_mod, str(scorer_meta["entrypoint"]))
+                outputs: list[str] = []
+                for c in cases:
+                    it = eng.chat(
+                        [{"role": "user", "content": c["prompt"]}],
+                        max_tokens=int(c.get("max_tokens", 64)),
+                        temperature=0.0,
+                        enable_thinking=False,
+                        speculative=False,
+                    )
+                    _mx_sync()
+                    outputs.append(it.text)
                     total_completion_tokens += int(it.completion_tokens)
-                    mtp_totals["draft_tokens"] += int(mstats.get("draft_tokens", 0) or 0)
-                    mtp_totals["verify_calls"] += int(mstats.get("verify_calls", 0) or 0)
-                    mtp_totals["accepted_tokens"] += int(mstats.get("accepted_tokens", 0) or 0)
-                    if mstats.get("walker_engaged"):
-                        mtp_totals["walker_engaged_cases"] += 1
-                    is_ok = bool(it.valid_schema) if schema is not None else bool(it.finish_reason in ("stop", "length"))
-                    valid_flags.append(is_ok)
-                    item_scores.append(1.0 if is_ok else 0.0)
                     case_records.append(
                         {
                             "id": str(c["id"]),
-                            "token_ids": list(it.token_ids),
-                            "finish_reason": it.finish_reason,
-                            "valid_schema": bool(it.valid_schema) if schema is not None else None,
+                            "target_context_tokens": c.get("target_context_tokens"),
+                            "prompt_tokens": int(it.prompt_tokens),
                             "completion_tokens": int(it.completion_tokens),
-                            "e2e_sec": round(dt_c, 4),
-                            "mtp_stats": dict(mstats) if isinstance(mstats, Mapping) else {},
+                            "finish_reason": it.finish_reason,
                         }
                     )
-            else:
-                prompts = [c["prompt"] for c in cases]
-                schemas = [c.get("json_schema") for c in cases]
-                per_doc = schemas if any(s is not None for s in schemas) else None
-                max_toks = max(int(c.get("max_tokens", 128)) for c in cases)
-                res = eng.generate_batch(
-                    prompts,
-                    per_doc_grammars=per_doc,
-                    max_tokens=max_toks,
-                    temperature=0.0,
-                    batch_size=batch_sz,
-                    speculative=spec_flag,
-                )
-                _mx_sync()
-                total_decode_sec = float(res.stats.get("decode_sec", 0.0) or 0.0)
-                mtp_totals["draft_tokens"] = int(res.stats.get("mtp_draft_tokens", 0) or 0)
-                mtp_totals["verify_calls"] = int(res.stats.get("mtp_verify_calls", 0) or 0)
-                mtp_totals["accepted_tokens"] = int(res.stats.get("mtp_accepted_tokens", 0) or 0)
-                for c, it in zip(cases, res.items):
+                scored = scorer_fn(cases, outputs)
+                valid_flags = [bool(v) for v in scored["per_item_valid"]]
+                item_scores = [float(s) for s in scored["per_item_scores"]]
+                if isinstance(scored.get("breakdown_by_suite_length"), Mapping):
+                    gdn_breakdown = dict(scored["breakdown_by_suite_length"])
+            else:  # suite == "cot"
+                for c in cases:
+                    it = eng.chat(
+                        [{"role": "user", "content": c["prompt"]}],
+                        reasoning_effort=str(c.get("reasoning_effort", "low")),
+                        thinking_budget_tokens=int(c.get("thinking_budget_tokens", 512)),
+                        answer_max_tokens=int(c.get("answer_max_tokens", 256)),
+                        temperature=0.0,
+                        speculative=False,
+                    )
+                    _mx_sync()
                     total_completion_tokens += int(it.completion_tokens)
-                    is_ok = bool(it.valid_schema) if c.get("json_schema") is not None else bool(it.finish_reason in ("stop", "length"))
-                    valid_flags.append(is_ok)
-                    item_scores.append(1.0 if is_ok else 0.0)
+                    total_thinking_tokens += int(getattr(it, "thinking_tokens", 0))
+                    total_answer_tokens += int(getattr(it, "answer_tokens", 0))
+                    prot = int(getattr(it, "protocol_tokens", 0))
+                    total_protocol_tokens += prot
+                    if prot > 0:
+                        clipped_traces += 1
+                    else:
+                        natural_closes += 1
+                    expected = c.get("expected_substring")
+                    ok = (str(expected) in it.text) if expected is not None else bool(it.text.strip())
+                    valid_flags.append(bool(it.finish_reason == "stop"))
+                    item_scores.append(1.0 if ok else 0.0)
                     case_records.append(
                         {
                             "id": str(c["id"]),
-                            "token_ids": list(it.token_ids),
+                            "thinking_tokens": int(getattr(it, "thinking_tokens", 0)),
+                            "answer_tokens": int(getattr(it, "answer_tokens", 0)),
+                            "protocol_tokens": prot,
                             "finish_reason": it.finish_reason,
-                            "completion_tokens": int(it.completion_tokens),
+                            "answer_ok": ok,
                         }
                     )
-        elif suite == "gdn":
-            import importlib
 
-            scorer_meta = spec["scorer"]
-            scorer_mod = importlib.import_module(str(scorer_meta["module"]))
-            scorer_fn = getattr(scorer_mod, str(scorer_meta["entrypoint"]))
-            outputs: list[str] = []
-            for c in cases:
-                it = eng.chat(
-                    [{"role": "user", "content": c["prompt"]}],
-                    max_tokens=int(c.get("max_tokens", 64)),
-                    temperature=0.0,
-                    enable_thinking=False,
-                    speculative=False,
-                )
-                _mx_sync()
-                outputs.append(it.text)
-                total_completion_tokens += int(it.completion_tokens)
-                case_records.append(
-                    {
-                        "id": str(c["id"]),
-                        "target_context_tokens": c.get("target_context_tokens"),
-                        "prompt_tokens": int(it.prompt_tokens),
-                        "completion_tokens": int(it.completion_tokens),
-                        "finish_reason": it.finish_reason,
-                    }
-                )
-            scored = scorer_fn(cases, outputs)
-            valid_flags = [bool(v) for v in scored["per_item_valid"]]
-            item_scores = [float(s) for s in scored["per_item_scores"]]
-            if isinstance(scored.get("breakdown_by_suite_length"), Mapping):
-                gdn_breakdown = dict(scored["breakdown_by_suite_length"])
-        else:  # suite == "cot"
-            for c in cases:
-                it = eng.chat(
-                    [{"role": "user", "content": c["prompt"]}],
-                    reasoning_effort=str(c.get("reasoning_effort", "low")),
-                    thinking_budget_tokens=int(c.get("thinking_budget_tokens", 512)),
-                    answer_max_tokens=int(c.get("answer_max_tokens", 256)),
-                    temperature=0.0,
-                    speculative=False,
-                )
-                _mx_sync()
-                total_completion_tokens += int(it.completion_tokens)
-                total_thinking_tokens += int(getattr(it, "thinking_tokens", 0))
-                total_answer_tokens += int(getattr(it, "answer_tokens", 0))
-                prot = int(getattr(it, "protocol_tokens", 0))
-                total_protocol_tokens += prot
-                if prot > 0:
-                    clipped_traces += 1
-                else:
-                    natural_closes += 1
-                expected = c.get("expected_substring")
-                ok = (str(expected) in it.text) if expected is not None else bool(it.text.strip())
-                valid_flags.append(bool(it.finish_reason == "stop"))
-                item_scores.append(1.0 if ok else 0.0)
-                case_records.append(
-                    {
-                        "id": str(c["id"]),
-                        "thinking_tokens": int(getattr(it, "thinking_tokens", 0)),
-                        "answer_tokens": int(getattr(it, "answer_tokens", 0)),
-                        "protocol_tokens": prot,
-                        "finish_reason": it.finish_reason,
-                        "answer_ok": ok,
-                    }
-                )
-
-        _mx_sync()
+            _mx_sync()
         wall_sec = time.perf_counter() - t_work0
         _, ref = guard.check()
         mem_after_workload = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
@@ -3064,8 +3177,10 @@ def _run_qwen4_special_suite_worker(
         )
         diag: dict[str, Any] = {
             "qwen4_suite": suite,
+            "executions": [execution] if execution else [],
             "manifest_sha256": preflight["manifest_sha256"],
-            "item_ids": item_ids,
+            **case_identity(config_label, suite, "mlx", "none", **{suite: cases}),
+            "installed_overlays": installed_overlays,
             "cold_load_sec": cold_load_sec,
             "warmup_sec": warmup_sec,
             "batch_size": batch_sz,
@@ -3128,6 +3243,7 @@ def _run_qwen4_special_suite_worker(
             memory_4bucket_gb=mem4,
             sub_benchmarks=sub_payload,
             host_mem_gb=host_mem_gb,
+            qualify=getattr(extra, "_qualifying", False),
         )
         if suite == "gdn" and layer_telem["qsa_sparse_select_calls_total"] == 0 and any(
             int(c.get("target_context_tokens", 0) or 0) > 2048 for c in cases
@@ -3140,6 +3256,19 @@ def _run_qwen4_special_suite_worker(
         return [rec]
     finally:
         eng.close()
+
+
+def _cat3_identity(
+    label: str, backend: str, qualifying: bool, **suites: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Workloads key cases by dataset and ID. Codec manifests bind both fields separately."""
+    identity = case_identity(label, "cat3", backend, "none", **suites)
+    if not qualifying:
+        identity["item_ids"] = [
+            f"{suite}:{item}" if item else ""
+            for suite, item in zip(identity["slice_ids"], identity["item_ids"], strict=True)
+        ]
+    return identity
 
 
 def _run_llm_worker(
@@ -3176,6 +3305,7 @@ def _run_llm_worker(
         model_dirs.extend(stock_hf_model_files(pkg_name))
     elif pkg_name.startswith("coreai-"):
         model_dirs.append(_coreai_cache_dir())
+    model_dirs.extend(Path(v).resolve() for k in strict.CODEC_DIRS if (v := getattr(extra, k, None)))
     probe = FourBucketMemoryProbe(model_directories=model_dirs or None)
     guard = DeviceMemoryGuard()
     guard_tripped = False
@@ -3236,6 +3366,8 @@ def _run_llm_worker(
             "warmup": True,
             "warmup_ane": (eff_mode == "hetero"),
         }
+        if getattr(extra, "l5_dir", None):
+            g4_kw["l5_dir"] = extra.l5_dir
         try:
             eng = FastGemma4Engine(**g4_kw)
         except ValueError as exc:
@@ -3265,6 +3397,7 @@ def _run_llm_worker(
             kv_i8=qwen_kv,
             local_files_only=True,
             warmup=True,
+            **({"l5_dir": extra.l5_dir} if getattr(extra, "l5_dir", None) else {}),
         )
         ltok = eng.tokenizer.llguidance_tokenizer()
         mtp_tag = "_mtp" if use_mtp else ""
@@ -3282,7 +3415,7 @@ def _run_llm_worker(
             engine_cls=FastQwen4Engine,
         )
         t_q4_load = time.perf_counter()
-        eng = FastQwen4Engine(**q4_kw)
+        eng, installed_overlays = load_checked_qwen4(FastQwen4Engine, q4_kw)
         qwen4_cold_load_sec = round(time.perf_counter() - t_q4_load, 4)
         qwen4_eff_gdn = str(getattr(eng, "gdn_state_mode", qwen4_eff_gdn))
         qwen4_eff_fp32_router = bool(
@@ -3355,6 +3488,7 @@ def _run_llm_worker(
     elif pkg_name == "fast-qwen4":
         model_settings = {
             "qwen4_suite": extra.qwen4_suite,
+            "installed_overlays": installed_overlays,
             "model_name": getattr(eng, "model_name", "fast-qwen4"),
             "vocab_profile": extra.vocab_profile,
             "output_vocab_size": len(getattr(eng, "new_to_old", ())),
@@ -3380,6 +3514,17 @@ def _run_llm_worker(
             "cold_load_sec": qwen4_cold_load_sec,
             "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
         }
+
+    if pkg_name in ("fast-qwen3", "fast-gemma4") and getattr(extra, "l5_dir", None):
+        actual = getattr(eng.model, "_l5_dir", None)
+        if actual is None or Path(actual).resolve() != extra.l5_dir.expanduser().resolve():
+            eng.close()
+            raise ValueError("L5 adapter unavailable after load")
+        model_settings["l5_loaded"] = True
+        model_settings["l5_load_stats"] = getattr(eng.model, "_l5_load_stats", None)
+    backend = "mlx" if pkg_name.startswith("fast-") else pkg_name
+
+    executions = []
 
     def _generate_batch(
         prompts: list[str],
@@ -3518,8 +3663,14 @@ def _run_llm_worker(
                 # Pass whitespace_flexible=True explicitly in Cat-4/7 per QW4-2d spec.
                 kwargs["whitespace_flexible"] = True
 
-        res = eng.generate_batch(prompts, **kwargs)
-        _mx_sync()
+        if pkg_name == "fast-qwen4" and getattr(extra, "_qualifying", False) and category is not None:
+            with eng.capture_execution() as execution:
+                res = eng.generate_batch(prompts, **kwargs)
+                _mx_sync()
+            executions.append(execution)
+        else:
+            res = eng.generate_batch(prompts, **kwargs)
+            _mx_sync()
         if pkg_name == "fast-qwen4" and model_settings:
             model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None
         texts = [it.text for it in res.items]
@@ -3701,6 +3852,11 @@ def _run_llm_worker(
             comp3 = float(np.mean([float(np.mean(if_scores_for_comp)), float(r_mm["exact_accuracy"]), float(np.mean(reason_scores))]))
             diag3 = {
                 **model_settings,
+                **_cat3_identity(
+                    config_label, backend, getattr(extra, "_qualifying", False),
+                    ifbench_test=ifb_items, ifeval=ife_items, mmlu_redux_2=mm_items,
+                    math_500=math_items, livebench_reasoning=lb_items,
+                ),
                 "composite_macro_score": round(comp3, 6),
                 "if_prompt_loose_acc": round(float(np.mean(if_scores_for_comp)), 6),
                 "mmlu_redux_exact_acc": r_mm["exact_accuracy"],
@@ -3711,6 +3867,9 @@ def _run_llm_worker(
                 "finish_length_count": tot_fin_len,
                 "device_guard_tripped": guard_tripped,
             }
+            if executions:
+                diag3["executions"] = executions
+                executions = []
             diag3.update(batch_record.get(3, {}))
             if pub_llm is not None:
                 _merge_daemon_telemetry(mem3, diag3, pub_llm.telemetry())
@@ -3765,6 +3924,7 @@ def _run_llm_worker(
                     llg_modes.append(False)
 
             for use_llg in llg_modes:
+                executions = []
                 t0 = time.perf_counter()
                 sub4: dict[str, Any] = {"jsonschemabench_compiler": jsb_diag}
                 all_v4: list[bool] = []
@@ -3780,7 +3940,7 @@ def _run_llm_worker(
                 lq_txt, lq_fr, lq_ids, lq_st = _generate_batch(
                     lq_prompts,
                     category=4,
-                    system_prompt="Extract fields strictly from the document as compact JSON matching the schema.",
+                    system_prompt=EXTRACTION_SYSTEM,
                     per_doc_schemas=lq_schemas,
                     max_tokens=256 if smoke else 512,
                     reasoning_effort="low",
@@ -3801,7 +3961,7 @@ def _run_llm_worker(
                 bf_txt, bf_fr, bf_ids, bf_st = _generate_batch(
                     bf_prompts,
                     category=4,
-                    system_prompt="Select matching tool calls or return empty tool_calls if none apply. Output raw JSON only.",
+                    system_prompt=TOOL_SYSTEM,
                     per_doc_schemas=bf_schemas,
                     max_tokens=192 if smoke else 384,
                     reasoning_effort="low",
@@ -3824,6 +3984,10 @@ def _run_llm_worker(
                 mem4 = _memory_4bucket_dict(probe)
                 fb_rate = float(tot_fb_4) / float(max(1, tot_comp_4))
                 diag4 = {
+                    **case_identity(
+                        config_label, "cat4", backend, "on" if use_llg else "off",
+                        liquidai_extraction=lq_items, bfcl_v3=bfcl_items,
+                    ),
                     "llguidance": bool(use_llg),
                     "grounded_field_f1": r_lq["grounded_field_f1"],
                     "valid_schema_rate": r_lq["valid_schema_rate"],
@@ -3847,14 +4011,11 @@ def _run_llm_worker(
                 if pkg_name == "fast-qwen4":
                     after_work = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=qwen4_ple_path)
                     qwen4_mem_phases["after_workload"] = after_work
-                    lq_ids_ord = [str(it.get("id", f"lq-{i}")) for i, it in enumerate(lq_items)]
-                    bf_ids_ord = [str(it.get("id", f"bfcl-{i}")) for i, it in enumerate(bfcl_items)]
                     diag4.update(
                         {
                             "whitespace_flexible": True if use_llg else None,
-                            "item_ids": [*lq_ids_ord, *bf_ids_ord],
-                            "liquidai_ids": lq_ids_ord,
-                            "bfcl_ids": bf_ids_ord,
+                            "liquidai_ids": diag4["item_ids"][:len(lq_items)],
+                            "bfcl_ids": diag4["item_ids"][len(lq_items):],
                             "historical_omlx_speedup_vs_308s": round(308.0 / max(wall4, 1e-6), 3),
                             "mlx_peak_gib": after_work["mlx_peak_gib"],
                             "memory_phases": dict(qwen4_mem_phases),
@@ -3866,6 +4027,18 @@ def _run_llm_worker(
                             **_qwen4_layer_telemetry(eng.model, qwen4_eff_gdn),
                         }
                     )
+                if getattr(extra, "_qualifying", False):
+                    diag4["device_guard_armed"] = bool(guard.armed)
+                    diag4["inputs_hash"] = strict.fingerprint([lq_items, bfcl_items])
+                    # Keep raw model answers in the local report for per-case review.
+                    diag4["case_outputs"] = [*lq_txt, *bf_txt]
+                    diag4["output_hash"] = strict.fingerprint(diag4["case_outputs"])
+                    diag4["num_mask_fallbacks"] = tot_fb_4
+                    critical = critical_cases(lq_items, lq_txt, bfcl_items, bf_txt)
+                    diag4.update(tool_check=TOOL_CHECK, critical_case_ids=critical,
+                                 critical_substitutions={k: len(v) for k, v in critical.items()},
+                                 executions=executions)
+                    executions = []
                 diag4.update(batch_record.get(4, {}))
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem4, diag4, pub_llm.telemetry())
@@ -3952,6 +4125,9 @@ def _run_llm_worker(
                     else:
                         lc_valid = [bool(fr != "error") for fr in lc_fr]
                     diag6: dict[str, Any] = {
+                        "executions": executions,
+                        "manifest_sha256": _sha256_file(r2_manifest_p),
+                        **case_identity(config_label, "cat6", backend, "none", long_context=mat_cases),
                         "completion_tokens": tot_lc_comp,
                         "completion_tokens_per_sec": round(tot_lc_comp / max(wall6, 1e-6), 2),
                         "context_lengths": sorted({int(c.get("target_context_tokens") or 0) for c in mat_cases}),
@@ -3965,6 +4141,7 @@ def _run_llm_worker(
                     }
                     if pub_llm is not None:
                         _merge_daemon_telemetry(mem6, diag6, pub_llm.telemetry())
+                    executions = []
                     sub6 = {k: v for k, v in lc_eval.items() if not k.startswith("per_item_")}
                     pending_records.append(
                         {
@@ -4030,6 +4207,11 @@ def _run_llm_worker(
                 mem7 = _memory_4bucket_dict(probe)
                 ext_eval = evaluate_external_structured_eval(ext_items, ext_outputs, finish_reasons=ext_frs)
                 diag7: dict[str, Any] = {
+                    "executions": executions,
+                    **case_identity(
+                        config_label, "cat7", backend, "on" if use_ext_llg else "off",
+                        external_structured=ext_items,
+                    ),
                     "llguidance_enabled": use_ext_llg,
                     "completion_tokens": tot_ext_comp,
                     "completion_tokens_per_sec": round(tot_ext_comp / max(wall7, 1e-6), 2),
@@ -4066,7 +4248,7 @@ def _run_llm_worker(
                     fallback_peak_gb=daemon_pk,
                 )
         for item in pending_records:
-            records.append(_build_record(**item))
+            records.append(_build_record(**item, qualify=getattr(extra, "_qualifying", False)))
     finally:
         if pub_llm is not None:
             pub_llm.close()
@@ -4315,11 +4497,16 @@ def _resolve_fast_ocr_model_arg(ocr_model: str | None) -> str | Path | None:
 def _summarize_cat5_rates(
     metas: Sequence[Mapping[str, Any]],
     *,
-    n_pages: int,
     wall_sec: float,
     default_family: str,
+    n_pages: int | None = None,
+    items: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate page throughput and token generation rates for a Category 5 benchmark record."""
+    if items is not None:
+        n_pages = len(items)
+    if n_pages is None:
+        raise ValueError("OCR rates need pages or their count")
     n = max(1, int(n_pages))
     wall = max(float(wall_sec), 1e-6)
     gen_toks = [int(m.get("generated_tokens", 0) or 0) for m in metas]
@@ -4339,8 +4526,15 @@ def _summarize_cat5_rates(
     family = next((str(m.get("model_family")) for m in metas if m.get("model_family")), default_family)
     backends_used = sorted({str(m.get("backend_used") or "") for m in metas if m.get("backend_used")})
     return {
+        **({"item_ids": [str(item["id"]) for item in items if "id" in item]} if items is not None else {}),
         "model_family": family,
         "backends_used": backends_used,
+        "per_item_backend": [m.get("backend_used") for m in metas],
+        "per_item_complete": [m.get("complete") for m in metas],
+        "per_item_speculative_mode": [m.get("speculative_mode") for m in metas],
+        "per_item_drafted_tokens": [m.get("drafted_tokens") for m in metas],
+        "per_item_finish_reason": [m.get("finish_reason") for m in metas],
+        "per_item_elapsed_sec": [m.get("elapsed_sec") for m in metas],
         "pages_per_sec": round(float(n_pages) / wall, 4),
         "sec_per_page": round(wall / float(n), 4),
         "total_generated_tokens": total_gen,
@@ -4696,7 +4890,11 @@ def _run_cat5_worker(
 
     def _fast_result_meta(res: Any) -> dict[str, Any]:
         return {
+            "complete": getattr(res, "complete", res.finish_reason == "stop"),
+            "speculative_mode": (getattr(res, "metadata", None) or {}).get("speculative_mode"),
+            "drafted_tokens": getattr(res.timings, "drafted_tokens", None),
             "backend_used": res.backend_used,
+            "finish_reason": res.finish_reason,
             "model_family": default_family,
             "generated_tokens": int(res.timings.generated_tokens),
             "prompt_tokens": int(res.timings.prompt_tokens),
@@ -4829,6 +5027,7 @@ def _run_cat5_worker(
         prompt_seq = list(prompts) if prompts is not None else [None] * len(pil_imgs)
         schema_seq = list(schemas) if schemas is not None else [None] * len(pil_imgs)
         for pil_img, pr_i, sc_i in zip(pil_imgs, prompt_seq, schema_seq):
+            started = time.perf_counter()
             tx, fr, md = _run_image_ocr(
                 pil_img,
                 prompt=pr_i,
@@ -4838,7 +5037,7 @@ def _run_cat5_worker(
             )
             preds_l.append(tx)
             reasons_l.append(fr)
-            metas_l.append(md)
+            metas_l.append({**md, "finish_reason": fr, "elapsed_sec": time.perf_counter() - started})
         return preds_l, reasons_l, metas_l
 
     def _run_pdf_page_ocr(
@@ -4941,7 +5140,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -4999,7 +5198,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5060,7 +5259,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 vocab_desc = (
                     f"custom_{extra.ocr_vocab_size}"
                     if extra.ocr_vocab_size
@@ -5131,7 +5330,7 @@ def _run_cat5_worker(
                     guard_tripped = True
                 ev = evaluate_cord_v2(items, preds, finish_reasons=reasons)
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5197,7 +5396,7 @@ def _run_cat5_worker(
                     guard_tripped = True
                 ev = evaluate_vrdu(items, preds, finish_reasons=reasons)
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5284,7 +5483,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(suite_items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=suite_items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5344,7 +5543,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5434,7 +5633,7 @@ def _run_cat5_worker(
                     allow_html_tables=allow_html_tables or (pkg_name != "fast-ocr"),
                 )
                 mem4 = _memory_4bucket_dict(probe)
-                rate_diag = _summarize_cat5_rates(metas, n_pages=len(suite_items), wall_sec=wall, default_family=default_family)
+                rate_diag = _summarize_cat5_rates(metas, items=suite_items, wall_sec=wall, default_family=default_family)
                 diag = {
                     "backend": eff_backend,
                     **rate_diag,
@@ -5475,6 +5674,21 @@ def _run_cat5_worker(
             gemma4_eng.close()
         if fast_eng is not None and hasattr(fast_eng, "close"):
             fast_eng.close()
+    if pkg_name == "fast-ocr":
+        for record in records:
+            suite = next(iter(record.get("sub_benchmarks") or {}), "")
+            width = _resolve_cat5_suite_batch_size(suite, extra)
+            record["diagnostics"].update(
+                phase="warm", batch_size=width, requested_speculative=extra.speculative,
+            )
+            # Only the serial dispatch guarantees one caller request per item.
+            if width == 1:
+                record["diagnostics"]["request_count"] = record["n_items"]
+    if pkg_name == "fast-ocr" and extra.ocr_model and eff_backend != "apple-vision":
+        for record in records:
+            # The selected checkpoint may be bypassed by auto routing. Keep
+            # the actual per-page backend separately in the same diagnostics.
+            record["diagnostics"]["model_checkpoint"] = Path(str(extra.ocr_model)).name
     return records
 
 
@@ -5880,6 +6094,7 @@ def _run_visual_retrieval_worker(
         diag = {
             **extra_diag,
             "n_images": len(images),
+            "item_ids": [str(item["id"]) for item in corpus],
             "recall_at_1": scored["recall_at_1"],
             "recall_at_5": scored["recall_at_5"],
             "mrr_at_10": scored["mrr_at_10"],
@@ -5915,13 +6130,20 @@ def _run_visual_retrieval_worker(
 
 def _run_worker_main(args: argparse.Namespace) -> int:
     """Isolated child subprocess entrypoint executing one package+config under wired_limit & 4-bucket probes."""
-    lock, _ = load_lockfile(args.lockfile)
+    lock, lock_sha = load_lockfile(args.lockfile)
     cache_dir = resolve_cache_dir(args.cache_dir)
     env_meta = collect_env_telemetry()
     host_mem = _host_mem_gb(env_meta)
     pkg_name = str(args.worker_package)
-    extra = _parse_extra_flags(shlex.split(args.worker_extra_flags or ""))
-    _, gauntlet_datasets, _ = _resolve_gauntlet_slice(
+    qualify = getattr(args, "qualify", False)
+    extra = _parse_extra_flags(shlex.split(args.worker_extra_flags or ""), qualify=qualify)
+    extra._qualifying = qualify
+    pack_hashes = {}
+    if qualify and args.policy_hash:
+        pack_hashes = {key[:-4]: strict.pack_identity(key[:-4], getattr(extra, key))
+                       for key in strict.CODEC_DIRS if getattr(extra, key, None)}
+    _check_codec_package(pkg_name, extra)
+    _, gauntlet_datasets, gauntlet_sha = _resolve_gauntlet_slice(
         getattr(args, "slice", "default"),
         getattr(args, "gauntlet_manifest", None),
     )
@@ -6171,6 +6393,17 @@ def _run_worker_main(args: argparse.Namespace) -> int:
                 else:
                     raise
 
+    if qualify:
+        from fast_shared.bench import get_unified_memory_footprint
+        record_peaks(recs, get_unified_memory_footprint()["lifetime_max_phys_footprint_bytes"])
+        workload = strict.workload_hash(args, lock_sha, gauntlet_sha)
+        for rec in recs:
+            strict.observe(rec, extra, workload)
+            if extra.model_dir and pkg_name == "fast-qwen4":
+                rec.update(strict.model_identity(extra.model_dir))
+            if args.policy_hash:
+                rec["policy_hash"] = args.policy_hash
+                rec["pack_hashes"] = pack_hashes
     out_file = getattr(args, "worker_out_file", None)
     write_worker_json({"records": recs}, worker_out_file=out_file, marker=_WORKER_MARKER)
     if recs and all(r.get("status") == "skipped" for r in recs):
@@ -6208,6 +6441,10 @@ def _spawn_isolated_worker(
         "--tier",
         args.tier,
     ]
+    if getattr(args, "qualify", False):
+        cmd.append("--qualify")
+        if args.launch.get("policy_hash"):
+            cmd.extend(["--policy-hash", args.launch["policy_hash"]])
     if args.lockfile:
         cmd.extend(["--lockfile", str(args.lockfile)])
     if args.cache_dir:
@@ -6278,6 +6515,8 @@ def _spawn_isolated_worker(
         skip_exit_codes=(EXIT_SKIP,),
         stderr_tail_lines=20,
     )
+    if getattr(args, "qualify", False):
+        return strict.process_records(res, args.launch)
     if res["timed_out"]:
         return [
             {
@@ -6293,6 +6532,17 @@ def _spawn_isolated_worker(
     payload = res.get("payload")
     if isinstance(payload, dict) and isinstance(payload.get("records"), list):
         recs = list(payload["records"])
+        clean_skip = (
+            res["status"] == "skipped" and res.get("returncode") == EXIT_SKIP and recs
+            and all(_skipped_record(row) for row in recs)
+        )
+        if not clean_skip and (res["status"] != "ok" or res.get("returncode")):
+            for row in recs:
+                row.update(
+                    status="failed",
+                    gate_verdict="FAIL",
+                    gate_reasons=[*row.get("gate_reasons", []), f"worker exit={res.get('returncode')}"],
+                )
         top_bw_warns = payload.get("roofline_bw_warnings")
         if top_bw_warns is not None and recs:
             warns = (
@@ -6347,60 +6597,271 @@ def _spawn_isolated_worker(
     ]
 
 
+def _manifest(path: str | None, *reports: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read the plan once. An external plan must agree with every embedded copy."""
+    plans = [json.loads(Path(path).read_text(encoding="utf-8"))] if path else []
+    plans.extend(doc["expected_manifest"] for doc in reports if "expected_manifest" in doc)
+    if not plans:
+        return None
+    validate_manifest(plans[0])
+    if any(plan != plans[0] for plan in plans[1:]):
+        raise ValueError("expected manifests differ")
+    return plans[0]
+
+
+def _observations(records: Sequence[Mapping[str, Any]], arm: str, errors: list[str]) -> list[dict]:
+    """Expand the actual children and item IDs, never fill gaps from the plan."""
+    observed = []
+    for record in records:
+        for child in record.get("child_records", [record]):
+            if child.get("arm") != arm:
+                errors.append(f"wrong arm in {arm} report: {_record_label(child)}")
+            ids = (child.get("diagnostics") or {}).get("item_ids")
+            if ids is None:
+                ids = [child.get("case")]
+            if not isinstance(ids, list) or not ids or ("case" in child and ids != [child["case"]]):
+                errors.append(f"invalid case IDs in {_record_label(child)}")
+                continue
+            if child.get("status") == "ok" and (
+                child.get("n_items", len(ids)) != len(ids)
+                or len(child.get("per_item_effective_scores") or []) != len(ids)
+            ):
+                errors.append(f"case/score count mismatch in {_record_label(child)}: {ids}")
+            if child.get("status") == "ok":
+                valid = child.get("per_item_valid")
+                if not isinstance(valid, list) or len(valid) != len(ids):
+                    errors.append(f"missing or mismatched per_item_valid in {_record_label(child)}: {ids}")
+                    valid = []
+                for index, item_id in enumerate(ids):
+                    if index >= len(valid) or valid[index] is not True:
+                        errors.append(f"invalid case={item_id!r} in {_record_label(child)}")
+                if valid and child.get("n_valid", len(ids)) != sum(flag is True for flag in valid):
+                    errors.append(f"inconsistent validity count in {_record_label(child)}: {ids}")
+            identity = {k: child.get(k) for k in (*ID_FIELDS, "status", "gate_verdict", "gate_reasons", "error")}
+            observed.extend({**identity, "case": item_id} for item_id in ids)
+    return observed
+
+
+def _record_label(row: Mapping[str, Any]) -> str:
+    extra = " ".join(f"{k}={row[k]}" for k in ID_FIELDS if k in row)
+    return f"{_compare_record_key(row)} config={row.get('config_label')} {extra}".strip()
+
+
+def _skipped_record(row: Mapping[str, Any]) -> bool:
+    return row.get("status") == "skipped" and row.get("gate_verdict") == "SKIP"
+
+
+def _record_errors(records: Sequence[Mapping[str, Any]], *, legacy: bool = False) -> list[str]:
+    errors = []
+    for row in records:
+        label = _record_label(row)
+        children = row.get("child_records", [])
+        if "abba_repeats" in row and (not children or len(children) != row["abba_repeats"]):
+            errors.append(f"missing ABBA repeats for {label}")
+        if children:
+            repeats = [(c.get("cycle", 1), c.get("repeat")) for c in children]
+            if len(set(repeats)) != len(children):
+                errors.append(f"duplicate child repeats for {label}: {repeats}")
+        for i, child in enumerate([row, *children]):
+            status = child.get("status", "ok" if legacy else None)
+            gate = child.get("gate_verdict", "PASS" if legacy else None)
+            if status != "ok" or gate != "PASS" or child.get("verdict", "PASS") != "PASS":
+                origin = f" child {i}" if i else ""
+                errors.append(f"{label}{origin} status={status} gate={gate} verdict={child.get('verdict', gate)} "
+                              f"{child.get('gate_reasons') or child.get('error') or ''}")
+    return errors
+
+
+def _pair_key(row: Mapping[str, Any]) -> tuple:
+    if "scenario" in row:
+        # The manifest fixes each arm's model, interface and route independently.
+        ids = (row.get("diagnostics") or {}).get("item_ids")
+        cases = tuple(map(str, ids)) if isinstance(ids, list) else (row.get("case"),)
+        return tuple(cases if k == "case" else row.get(k) for k in PAIR_FIELDS)
+    return _compare_record_key(row)
+
+
+def _match_records(
+    baseline: Sequence[dict], candidate: Sequence[dict], errors: list[str], *, abba: bool = False,
+) -> list[tuple[dict, dict]]:
+    """One-to-one joins only. Allow a label change for a single unambiguous pair."""
+    groups: dict[tuple, tuple[list, list]] = {}
+    # A declared ABBA treatment can itself be a backend or grammar switch.
+    # Keep those dimensions when disambiguating multiple rows from a package.
+    unique: set[tuple] = set()
+    if abba:
+        from collections import Counter
+
+        counts = [Counter(_compare_record_key(r)[:3] for r in records) for records in (baseline, candidate)]
+        unique = {key for key, count in counts[0].items() if count == counts[1][key] == 1}
+    for side, records in enumerate((baseline, candidate)):
+        for row in records:
+            key = _pair_key(row)
+            if "scenario" not in row and key[:3] in unique:
+                key = key[:3]
+            groups.setdefault(key, ([], []))[side].append(row)
+    pairs = []
+    for key, sides in groups.items():
+        unique = all(len(side) <= 1 for side in sides)
+        indexed: tuple[dict, dict] = ({}, {})
+        for arm, side, by_label in zip(ARMS, sides, indexed):
+            for row in side:
+                label = None if unique else row.get("config_label")
+                if label in by_label:
+                    errors.append(f"duplicate {arm} {_record_label(row)}")
+                by_label[label] = row
+        left, right = indexed
+        for arm, own, opposite in (("candidate", left, right), ("baseline", right, left)):
+            for label in own.keys() - opposite.keys():
+                errors.append(f"missing {arm} for {_record_label(own[label])}")
+        for label, br in left.items():
+            if label not in right:
+                continue
+            cr = right[label]
+            lhs, rhs = [(r.get("diagnostics") or {}).get("item_ids") for r in (br, cr)]
+            if lhs != rhs:
+                errors.append(f"mismatched ordered item_ids for {key}: baseline={lhs} candidate={rhs}")
+            for arm, ids in zip(ARMS, (lhs, rhs)):
+                if isinstance(ids, list) and len(set(map(str, ids))) < len(ids):
+                    errors.append(f"duplicate IDs for {key} {arm}: {ids}")
+            if br.get("abba_repeats") != cr.get("abba_repeats"):
+                errors.append(f"mismatched repeat counts for {key}")
+            pairs.append((br, cr))
+    return pairs
+
+
+
+def _strict_pair(
+    args: argparse.Namespace, pkg: str, python: str, shared: str, arms: list[tuple[str, str]],
+    run: strict.Run, overrides: list[str], rounds: int, cooldown: float = 0,
+) -> list[dict[str, Any]]:
+    """Use the same schedule and raw process handling from both runners."""
+    if run.stopped:
+        return []
+    manifest = run.manifest
+    flags = _paired_flags(shared, arms, overrides)
+    for raw in flags.values():
+        strict.check_package_flags(pkg, raw)
+    extras = {label: _parse_extra_flags(shlex.split(raw), qualify=True) for label, raw in flags.items()}
+    for extra in extras.values():
+        _check_codec_package(pkg, extra)
+    if {k: strict.config_hash(v) for k, v in extras.items()} != manifest["arms"]:
+        raise ValueError("arm labels or worker configuration differ from manifest")
+    if rounds != manifest["repeats"] or rounds <= 0:
+        raise ValueError("ABBA repeat count differs from manifest")
+    _, lock_sha = load_lockfile(args.lockfile)
+    _, _, gauntlet_sha = _resolve_gauntlet_slice(args.slice, args.gauntlet_manifest)
+    if strict.workload_hash(args, lock_sha, gauntlet_sha) != manifest["workload_hash"]:
+        raise ValueError("workload differs from manifest")
+    if pkg == "fast-qwen4":
+        if any(e.kv_mode in (None, "auto") or e.indexer_mode in (None, "auto") for e in extras.values()):
+            raise ValueError("qualification requires explicit --kv-mode and --indexer-mode")
+        for extra in extras.values():
+            strict.check_qwen4_slots(run.host["capacity_bytes"], extra.batch_size)
+        run.bind_gate(extras)
+        run.check_mtp(extras)
+        if all(extra.qwen4_suite == "mtp" for extra in extras.values()) and run.non_comparable:
+            return []
+    a = manifest["baseline"]
+    b = next(k for k in flags if k != a)
+    records = []
+    for repeat in range(1, rounds + 1):
+        for label in ((a, b) if repeat % 2 else (b, a)):
+            if records and cooldown:
+                time.sleep(cooldown)
+            args.launch = run.launch(pkg, label, repeat, extras[label])
+            with strict.pressure.window(True) as arm_window:
+                try:
+                    rows = _spawn_isolated_worker(
+                        python_exe=python, pkg_name=pkg, label=label, extra_flags=flags[label], args=args
+                    )
+                except OSError as exc:
+                    rows = strict.process_records({"status": "failed", "stderr": str(exc)}, args.launch)
+            args.launch["pressure_window"] = arm_window
+            delta, pressure_error = strict.pressure.assess(arm_window)
+            for row in rows:
+                row["swap_delta_mib"] = delta
+            records.extend(rows)
+            run.records.extend(rows)
+            run.save()
+            if "policy" in manifest and not pressure_error:
+                from bench_lib.observations import execution_issue
+                pressure_error = next((issue for row in rows if row.get("status") == "ok"
+                                       and (issue := execution_issue(row, manifest))), None)
+            if pressure_error or any(row.get("status") != "ok" or row.get("gate_verdict") != "PASS"
+                   or row.get("process_status") != "ok" or row.get("returncode") != 0
+                   or (isinstance(row.get("swap_delta_mib"), (int, float)) and row["swap_delta_mib"] > 0)
+                   or (isinstance(row.get("peak_bytes"), int)
+                       and row["peak_bytes"] > min(manifest["limit_bytes"], manifest["capacity_bytes"] * 80 // 100))
+                   for row in rows):
+                run.stopped = True
+                return records
+    return records
+
+
 def _aggregate_abba_records(runs: Sequence[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Aggregate repeated ABBA worker outputs by median wall_sec & EOT while preserving item scores."""
+    """Check every repeat, then summarize latency. Keep the complete underlying observations."""
     if not runs:
         return []
-    if len(runs) == 1:
-        return [dict(r) for r in runs[0]]
-
+    # A failed worker may have no benchmark label. Keep its failure in the
+    # corresponding slot. Reject any identity change between successful repeats.
     n_slots = max(map(len, runs))
-    aggregated: list[dict[str, Any]] = []
+    aggregated = []
     for slot_i in range(n_slots):
-        slot_records = [r[slot_i] if slot_i < len(r) else {} for r in runs]
+        slot_records = [r[slot_i] if slot_i < len(r) else {"status": "missing"} for r in runs]
         slot_runs = [r for r in slot_records if r.get("status") == "ok"]
-        if not slot_runs:
-            aggregated.append(dict(next(r for r in slot_records if r)))
-            continue
-        med_wall = float(statistics.median([float(r["wall_sec"]) for r in slot_runs]))
-        rep = dict(min(slot_runs, key=lambda r: abs(float(r["wall_sec"]) - med_wall)))
-        rep["wall_sec"] = round(med_wall, 4)
-        rep["raw_items_per_sec"] = round(float(rep["n_items"]) / max(med_wall, 1e-6), 4)
-        rep["valid_outputs_per_sec"] = round(float(rep["n_valid"]) / max(med_wall, 1e-6), 4)
-        rep["effective_outcome_per_sec"] = round(
-            float(rep["raw_items_per_sec"]) * float(rep["objective_score_e2e"]), 4
-        )
-        rep["abba_repeats"] = len(slot_runs)
+        errors = _record_errors(slot_records, legacy=True)
+        if len(slot_runs) != len(slot_records):
+            missing = [idx for idx, r in enumerate(slot_records, 1) if r.get("status") != "ok"]
+            errors.append(f"missing ABBA repeats: {missing}")
+        identities = {
+            (_compare_record_key(r), r.get("config_label"), r.get("n_items"),
+             *(r.get(k) for k in ID_FIELDS[:-2])) for r in slot_runs
+        }
+        if len(identities) > 1:
+            errors.append(f"mismatched ABBA records: {identities}")
+        id_lists = [(r.get("diagnostics") or {}).get("item_ids") for r in slot_runs]
+        if any(ids != id_lists[0] for ids in id_lists[1:]):
+            errors.append(f"mismatched ordered item_ids across ABBA repeats: {id_lists}")
+
+        if slot_runs:
+            med_wall = float(statistics.median(float(r["wall_sec"]) for r in slot_runs))
+            # Stable tie break for ancillary telemetry. All gate outcomes are
+            # checked independently, and each case contributes one mean score.
+            rep = dict(min(slot_runs, key=lambda r: (abs(float(r["wall_sec"]) - med_wall), r["wall_sec"])))
+            vectors = [r.get("per_item_effective_scores") for r in slot_runs]
+            if all(isinstance(v, list) and len(v) == rep["n_items"] for v in vectors):
+                rep["per_item_effective_scores"] = [round(statistics.fmean(col), 6) for col in zip(*vectors)]
+            elif any(v is not None for v in vectors):
+                errors.append("mismatched ABBA score counts")
+            rep["objective_score_e2e"] = round(statistics.fmean(r["objective_score_e2e"] for r in slot_runs), 6)
+            if all(isinstance(r.get("memory_4bucket_gb"), Mapping) for r in slot_runs):
+                peaks: dict[str, float] = {}
+                for row in slot_runs:
+                    for name, value in row["memory_4bucket_gb"].items():
+                        if isinstance(value, (float, int)):
+                            peaks[name] = max(value, peaks.get(name, value))
+                rep["memory_4bucket_gb"] = {**rep["memory_4bucket_gb"], **peaks}
+            rep["wall_sec"] = round(med_wall, 4)
+            rep["raw_items_per_sec"] = round(float(rep["n_items"]) / max(med_wall, 1e-6), 4)
+            rep["valid_outputs_per_sec"] = round(float(rep["n_valid"]) / max(med_wall, 1e-6), 4)
+            rep["effective_outcome_per_sec"] = round(rep["raw_items_per_sec"] * rep["objective_score_e2e"], 4)
+        else:
+            rep = dict(slot_records[0])
+        rep.pop("repeat", None)
+        rep.pop("cycle", None)
+        rep["abba_repeats"] = len(slot_records)
         rep["wall_series_sec"] = [round(float(r["wall_sec"]), 4) for r in slot_runs]
         rep["child_records"] = [
-            {
-                "repeat": idx_r,
-                "status": r.get("status"),
-                "wall_sec": r.get("wall_sec"),
-                "objective_score_e2e": r.get("objective_score_e2e"),
-                "effective_outcome_per_sec": r.get("effective_outcome_per_sec"),
-                "n_valid": r.get("n_valid"),
-                "n_items": r.get("n_items"),
-                "mlx_peak_gib": (r.get("diagnostics") or {}).get("mlx_peak_gib")
-                if isinstance(r.get("diagnostics"), Mapping)
-                else None,
-            }
-            for idx_r, r in enumerate(slot_records, 1)
+            {"repeat": idx, **r, "mlx_peak_gib": (r.get("diagnostics") or {}).get("mlx_peak_gib")}
+            for idx, r in enumerate(slot_records, 1)
         ]
-        # Reject missing repeats or mismatched item IDs across ABBA repetitions.
-        if len(slot_runs) != len(slot_records):
-            missing = [idx_r for idx_r, r in enumerate(slot_records, 1) if r.get("status") != "ok"]
+        if errors:
             rep["gate_verdict"] = "FAIL"
-            rep["gate_reasons"] = [*rep.get("gate_reasons", []), f"missing ABBA repeats: {missing}"]
-        id_lists = [
-            list((r.get("diagnostics") or {}).get("item_ids"))
-            for r in slot_runs
-            if isinstance(r.get("diagnostics"), Mapping)
-            and isinstance((r.get("diagnostics") or {}).get("item_ids"), list)
-        ]
-        if len(id_lists) >= 2 and any(ids != id_lists[0] for ids in id_lists[1:]):
-            rep["gate_verdict"] = "FAIL"
-            rep["gate_reasons"] = [*rep.get("gate_reasons", []), "mismatched ordered item_ids across ABBA repeats"]
+            rep["gate_reasons"] = errors
+        if not slot_runs:
+            aggregated.append(rep)
+            continue
         if rep.get("category") == 5 and isinstance(rep.get("diagnostics"), Mapping):
             diag5 = dict(rep["diagnostics"])
             n_it = max(1, int(rep.get("n_items", 1) or 1))
@@ -6605,25 +7066,34 @@ def _cmd_stage_gov(args: argparse.Namespace) -> int:
     return 0
 
 
-def _compare_record_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Disambiguating comparison key preventing Cat 2 (Laya/Kev) and Cat 4 (llg_on/llg_off) collisions."""
-    diag = rec.get("diagnostics") or {}
-    return (
-        rec.get("package"),
-        rec.get("category"),
-        rec.get("benchmark"),
-        diag.get("backend"),
-        diag.get("llguidance"),
-    )
+def _cmd_qualify(args: argparse.Namespace) -> int:
+    """Keep a benchmark's descriptive result separate from adopting a default."""
+    from bench_lib.workload_qualification import qualify
+
+    def read(path):
+        return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+
+    try:
+        result = qualify(read(args.expected_manifest), read(args.calibration), read(args.trial),
+                         confirmation=read(args.confirmation), parity=read(args.parity),
+                         deterministic=read(args.deterministic), parse_flags=_parse_extra_flags)
+    except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError) as exc:
+        result = {"verdict": "FAIL", "error": f"invalid evidence: {exc}"}
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0 if result["verdict"] == "PASS" else 1
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
+    if getattr(args, "qualify", False):
+        return strict.replay(args, [args.baseline, args.candidate])
     base_doc = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
     cand_doc = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
+    if any("qualification_manifest" in doc for doc in (base_doc, cand_doc)):
+        return strict.blocked("codec reports require --qualify and --qualification-manifest")
+    errors: list[str] = []
     if (base_doc.get("dataset_lock_sha256") and cand_doc.get("dataset_lock_sha256")
             and base_doc["dataset_lock_sha256"] != cand_doc["dataset_lock_sha256"]):
-        print(json.dumps({"comparisons": [], "verdict": "FAIL", "error": "Dataset lock fingerprints differ."}, indent=2))
-        return 1
+        errors.append("Dataset lock fingerprints differ.")
     base_env = base_doc.get("environment") or {}
     cand_env = cand_doc.get("environment") or {}
     base_chip = str(base_env.get("chip") or "Baseline")
@@ -6632,43 +7102,34 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         cand_env.get("mem_gb") or 0.0
     )
 
-    base_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-    for br in base_doc.get("results", []):
-        if br.get("status") == "skipped":
-            continue
-        base_by_key.setdefault(_compare_record_key(br), []).append(br)
-
+    try:
+        manifest = _manifest(args.expected_manifest, base_doc, cand_doc)
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"comparisons": [], "verdict": "FAIL", "coverage_errors": [str(exc)]}))
+        return 1
+    observed = []
+    sides = []
+    for arm, doc in zip(ARMS, (base_doc, cand_doc)):
+        records = doc.get("results", [])
+        sides.append(records)
+        errors.extend(f"{arm} {msg}" for msg in _record_errors(records, legacy=manifest is None))
+        if doc.get("coverage_errors"):
+            errors.extend(doc["coverage_errors"])
+        if manifest:
+            observed.extend(_observations(records, arm, errors))
+        elif any("scenario" in row for row in records):
+            errors.append(f"{arm} workload report requires a frozen expected manifest")
+    if manifest:
+        errors.extend(coverage_errors(manifest["expected"], observed))
+    pairs = _match_records(*sides, errors)
     comparisons: list[dict[str, Any]] = []
-    for cr in cand_doc.get("results", []):
-        if cr.get("status") == "skipped":
-            continue
-        key = _compare_record_key(cr)
-        bucket = base_by_key.get(key)
-        if not bucket:
-            continue
-        if len(bucket) == 1:
-            br = bucket[0]
-        else:
-            exact = [r for r in bucket if r.get("config_label") == cr.get("config_label")]
-            if len(exact) != 1:
-                comparisons.append(
-                    {
-                        "package": cr.get("package"),
-                        "category": cr.get("category"),
-                        "benchmark": cr.get("benchmark"),
-                        "baseline_label": None,
-                        "candidate_label": cr.get("config_label"),
-                        "baseline_chip": base_chip,
-                        "candidate_chip": cand_chip,
-                        "verdict": "FAIL",
-                        "reasons": [f"Ambiguous baseline match ({len(bucket)} records) for key {key}"],
-                    }
-                )
-                continue
-            br = exact[0]
+    if not pairs:
+        errors.append("No matching records found between baseline and candidate reports.")
+    for br, cr in (pairs if not errors else []):
         ev = evaluate_promotion_gates(
             br,
             cr,
+            **({"max_host_fraction": 0.78} if manifest else {}),
             profile=args.gate_profile,
             lossless_tolerance=args.lossless_tolerance,
             min_eot_ratio=float(args.min_eot_ratio),
@@ -6677,6 +7138,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         b_mem = float((br.get("memory_4bucket_gb") or {}).get("combined_with_model_mapped_gb", 0.0) or 0.0)
         c_mem = float((cr.get("memory_4bucket_gb") or {}).get("combined_with_model_mapped_gb", 0.0) or 0.0)
         comp_row: dict[str, Any] = {
+            **{k: cr[k] for k in ID_FIELDS if k in cr},
             "package": cr.get("package"),
             "category": cr.get("category"),
             "benchmark": cr.get("benchmark"),
@@ -6722,17 +7184,11 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                 }
             )
         comparisons.append(comp_row)
-    if not comparisons:
-        out_empty = {
-            "comparisons": [],
-            "verdict": "FAIL",
-            "error": "No matching records found between baseline and candidate reports.",
-        }
-        print(json.dumps(out_empty, indent=2))
-        return 1
     verdicts = {r["verdict"] for r in comparisons}
-    verdict = "FAIL" if "FAIL" in verdicts else "UNRESOLVED" if "UNRESOLVED" in verdicts else "PASS"
+    verdict = "FAIL" if errors or "FAIL" in verdicts else "UNRESOLVED" if "UNRESOLVED" in verdicts else "PASS"
     md_out = format_compare_markdown(comparisons, baseline_chip=base_chip, candidate_chip=cand_chip)
+    if errors:
+        md_out += "\n\n" + "\n".join(f"- {error}" for error in errors)
     if getattr(args, "markdown_out", None):
         out_m = Path(args.markdown_out)
         out_m.parent.mkdir(parents=True, exist_ok=True)
@@ -6746,6 +7202,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                     "baseline_environment": base_env,
                     "candidate_environment": cand_env,
                     "comparisons": comparisons,
+                    "coverage_errors": errors,
+                    **({"error": errors[-1]} if errors else {}),
+                    "ineligible": manifest.get("ineligible", []) if manifest else [],
                     "verdict": verdict,
                 },
                 indent=2,
@@ -6921,7 +7380,7 @@ def compute_public_comparisons(
 
 def _cmd_run(args: argparse.Namespace) -> int:
     lock, lock_sha = load_lockfile(args.lockfile)
-    env_meta = collect_env_telemetry()
+    env_meta = strict.host_metadata() if args.qualify else collect_env_telemetry()
     host_mem = _host_mem_gb(env_meta)
     quiescence = check_system_quiescence()
 
@@ -6992,7 +7451,44 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if 0 < host_mem < 23.0 and saw_group_token:
         pkg_names = [p for p in pkg_names if p not in ("fast-qwen4", "public-qwen4")]
 
+    args.extra_args = strict.shared_flags(args)
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
+    try:
+        manifest = _manifest(args.expected_manifest)
+        if manifest:
+            if abba_arms and args.extra_args:
+                raise ValueError("put all worker settings in the labeled arms, including codec directories")
+            for _, flags in abba_arms or [("", args.extra_args or "")]:
+                _parse_extra_flags(shlex.split(flags), strict=True)
+        if len(abba_arms) > 2:
+            raise ValueError("ABBA requires exactly two arms")
+        paired = len(abba_arms) == 2
+        if manifest and (paired == bool(args.arm)):
+            raise ValueError("declare either --arm or a two-arm --abba-compare with --expected-manifest")
+        if not manifest and any((args.arm, args.workload_scenario, args.workload_subtask, args.option_pair)):
+            raise ValueError("workload runs require --expected-manifest")
+        if manifest and args.omit_item_scores:
+            raise ValueError("workload runs require per-item scores")
+    except (ValueError, OSError) as exc:
+        print(f"Invalid workload plan: {exc}", file=sys.stderr)
+        return 1
+    # Freeze the dispatch order before the first child, including an odd final pair.
+    rounds = max(2, int(args.abba_rounds or 2)) if paired else 1
+    schedule = (["A", "B", "B", "A"] * (rounds // 2) + ["A", "B"] * (rounds % 2)
+                if paired else ["B" if args.arm == "candidate" else "A"])
+    per_arm = {arm: [[] for _ in range(rounds)] for arm in ARMS}
+    errors: list[str] = []
+    if not pkg_names:
+        errors.append("no eligible packages selected")
+
+    run = strict.Run(args, [], env_meta) if getattr(args, "qualify", False) else None
+    if run and set(pkg_names) != {s["package"] for s in run.manifest["suites"]}:
+        raise ValueError("package list differs from qualification manifest")
+    if not run:
+        for _, arm in abba_arms or [("", "")]:
+            extra = _parse_extra_flags(shlex.split(f"{args.extra_args} {arm}"))
+            for package in pkg_names:
+                _check_codec_package(package, extra)
     opt_lock_path = getattr(args, "lock_path", None)
     opt_min_free_gib = getattr(args, "min_free_mem_gib", None)
     gauntlet_profile, _, gauntlet_sha = _resolve_gauntlet_slice(
@@ -7002,6 +7498,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run:
         plan = {
             "dry_run": True,
+            "expected_manifest": manifest,
+            "schedule": schedule,
             "tier": args.tier,
             "slice": gauntlet_profile or "default",
             "gauntlet_manifest_sha256": gauntlet_sha,
@@ -7040,9 +7538,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if (opt_lock_path is None and opt_min_free_gib is None)
         else _hw_lock(opt_lock_path, min_free_mem_gib=opt_min_free_gib)
     )
+    if manifest:
+        from bench_lib.workload_qualification import hard_failure, lost_passing_cases, monitor_wired
+
     lock_info: SwapWindowInfo | None = None
     try:
-        with lock_ctx as lock_info:
+        with lock_ctx as lock_info, strict.pressure.window(run is not None) as pressure_window:
             for idx, pkg in enumerate(pkg_names, 1):
                 if idx > 1 and cooldown > 0.0:
                     time.sleep(cooldown)
@@ -7054,70 +7555,129 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     else args.python
                 )
 
-                if len(abba_arms) >= 2:
-                    # Interleaved A-B-B-A execution in isolated child subprocesses.
-                    (lbl_a, fl_a), (lbl_b, fl_b) = abba_arms[0], abba_arms[1]
-                    rounds = max(2, int(args.abba_rounds or 2))
-                    schedule = ["A", "B", "B", "A"] * max(1, rounds // 2)
-                    if rounds % 2 == 1:
-                        schedule.extend(["A", "B"])
-                    runs_a: list[list[dict[str, Any]]] = []
-                    runs_b: list[list[dict[str, Any]]] = []
-                    for step_i, tag in enumerate(schedule):
-                        if step_i > 0 and cooldown > 0.0:
-                            time.sleep(cooldown)
-                        lbl, fl = (lbl_a, fl_a) if tag == "A" else (lbl_b, fl_b)
-                        print(f"  ABBA step {step_i + 1}/{len(schedule)} [{tag}:{lbl}]...", file=sys.stderr, flush=True)
+                if run:
+                    results.extend(_strict_pair(args, pkg, worker_py, args.extra_args, abba_arms, run,
+                                                args.arm_override, args.abba_rounds, cooldown))
+                    if run.stopped:
+                        break
+                    continue
+                counts = {"A": 0, "B": 0}
+                for step, tag in enumerate(schedule):
+                    if step and cooldown > 0.0:
+                        time.sleep(cooldown)
+                    side = int(tag == "B")
+                    arm, index = ARMS[side], counts[tag]
+                    counts[tag] += 1
+                    lbl, fl = abba_arms[side if paired else 0] if abba_arms else ("", "")
+                    if paired:
+                        print(f"  ABBA step {step + 1}/{len(schedule)} [{tag}:{lbl}]...", file=sys.stderr, flush=True)
+                    with monitor_wired() if manifest else _null_ctx() as wired:
                         recs = _spawn_isolated_worker(
-                            python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
+                            python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=f"{args.extra_args} {fl}".strip(), args=args
                         )
-                        (runs_a if tag == "A" else runs_b).append(recs)
-                    agg_a = _aggregate_abba_records(runs_a)
-                    agg_b = _aggregate_abba_records(runs_b)
-                    for ra, rb in zip(agg_a, agg_b):
-                        if ra.get("status") == "ok" and rb.get("status") == "ok":
-                            ev = evaluate_promotion_gates(
-                                ra,
-                                rb,
-                                profile=args.gate_profile,
-                                lossless_tolerance=args.lossless_tolerance,
-                                min_eot_ratio=float(args.min_eot_ratio),
-                                host_mem_gb=host_mem if host_mem > 0 else None,
-                            )
-                            rb["se_paired_vs_baseline"] = ev.to_dict()["se_paired"]
-                            rb["gate_verdict"] = ev.verdict
-                            rb["gate_reasons"] = list(ev.reasons)
-                            comparisons.append(
-                                {
-                                    "package": pkg,
-                                    "category": rb.get("category"),
-                                    "benchmark": rb.get("benchmark"),
-                                    "baseline_label": ra.get("config_label"),
-                                    "candidate_label": rb.get("config_label"),
-                                    "abba_order": schedule,
-                                    **ev.to_dict(),
-                                }
-                            )
-                    results.extend(agg_a)
-                    results.extend(agg_b)
-                else:
-                    lbl, fl = abba_arms[0] if abba_arms else ("", args.extra_args or "")
-                    recs = _spawn_isolated_worker(
-                        python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
-                    )
-                    results.extend(recs)
+                    if manifest:
+                        for rec in recs:
+                            rec["diagnostics"] = {**(rec.get("diagnostics") or {}), "wired": wired}
+                    if not recs:
+                        errors.append(f"missing worker output {pkg} {arm} repeat={index + 1}")
+                    for rec in recs:
+                        row = dict(rec)
+                        if row.get("package") != pkg:
+                            errors.append(f"wrong package for {pkg} {arm} repeat={index + 1}: {_record_label(row)}")
+                        # Dispatch and worker metadata must agree independently of the plan.
+                        if manifest or paired:
+                            dispatch = {"arm": arm, "cycle": index // 2 + 1, "repeat": index % 2 + 1,
+                                        "chip": env_meta.get("brand"), "scenario": args.workload_scenario,
+                                        "subtask": args.workload_subtask, "option_pair": args.option_pair}
+                            for key, value in dispatch.items():
+                                if value is not None and row.setdefault(key, value) != value:
+                                    errors.append(f"unexpected {key} for {pkg} {arm}: {_record_label(row)}")
+                        if manifest:
+                            diag = row.get("diagnostics") or {}
+                            model = (diag.get("model_checkpoint") or diag.get("model_name")
+                                     or diag.get("model_family") or diag.get("backend") or pkg)
+                            row.setdefault("model", model)
+                            row.setdefault("interface", "_worker")
+                            row.setdefault("route", row.get("benchmark"))
+                        elif "scenario" in row:
+                            errors.append(f"workload record requires --expected-manifest: {_record_label(row)}")
+                        per_arm[arm][index].append(row)
+                    if manifest and hard_failure(recs, wired, host_mem, lock_info):
+                        errors.append(f"stop after hard failure or memory limit on {pkg} {arm} repeat {index + 1}")
+                        break
+                    if manifest and paired and min(counts.values()) > index:
+                        # In ABBA the second candidate arrives before its paired baseline.
+                        sides = [[r for r in per_arm[a][index] if r.get("package") == pkg] for a in ARMS]
+                        for left, right in _match_records(*sides, errors, abba=True):
+                            for case in lost_passing_cases(left, right):
+                                errors.append(f"lost a passing case {case!r} in {_record_label(right)}")
+                        if errors:
+                            break
+                if manifest and errors:
+                    break
     except InsufficientUmaHeadroomError as exc:
         print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
         return 2
 
+    if not run:
+        # Check the complete, unaggregated schedule first. Never promote a surviving
+        # subset or discard failed observations when coverage is incomplete.
+        observed = []
+        for arm, runs in per_arm.items():
+            if not paired and arm != (args.arm or "baseline"):
+                continue
+            for index, records in enumerate(runs, 1):
+                if manifest or paired:
+                    errors.extend(f"{arm} repeat={index} {msg}" for msg in _record_errors(records))
+                elif any(r.get("status") != "ok" and not _skipped_record(r) for r in records):
+                    errors.extend(_record_errors(records))
+                if manifest:
+                    observed.extend(_observations(records, arm, errors))
+                if paired:
+                    records.sort(key=lambda r: (repr(_pair_key(r)), str(r.get("config_label"))))
+        if manifest:
+            expected = [row for row in manifest["expected"] if paired or row["arm"] == args.arm]
+            errors.extend(coverage_errors(expected, observed))
+        if paired:
+            for left, right in zip(*per_arm.values(), strict=True):
+                _match_records(left, right, errors, abba=True)
+
+        if paired and not errors:
+            agg_a, agg_b = map(_aggregate_abba_records, per_arm.values())
+            results = [*agg_a, *agg_b]
+            errors.extend(_record_errors(results))
+            pairs = _match_records(agg_a, agg_b, errors, abba=True)
+            for ra, rb in (pairs if not errors else []):
+                ev = evaluate_promotion_gates(
+                    ra, rb, profile=args.gate_profile,
+                    **({"max_host_fraction": 0.78} if manifest else {}),
+                    lossless_tolerance=args.lossless_tolerance,
+                    min_eot_ratio=float(args.min_eot_ratio),
+                    host_mem_gb=host_mem if host_mem > 0 else None,
+                )
+                rb["se_paired_vs_baseline"] = ev.to_dict()["se_paired"]
+                rb["gate_verdict"] = ev.verdict
+                rb["gate_reasons"] = list(ev.reasons)
+                comparisons.append({
+                    **{k: rb[k] for k in ID_FIELDS if k in rb},
+                    "package": rb.get("package"), "category": rb.get("category"),
+                    "benchmark": rb.get("benchmark"), "baseline_label": ra.get("config_label"),
+                    "candidate_label": rb.get("config_label"), "abba_order": schedule, **ev.to_dict(),
+                })
+        else:
+            results = [row for runs in per_arm.values() for records in runs for row in records]
+        if errors:
+            comparisons.append({"benchmark": "coverage", "verdict": "FAIL", "reasons": errors})
+
     # Quiescence is sampled again at the end: contention that starts mid-run is invisible to the start check.
     quiescence_end = check_system_quiescence()
-    public_comparisons = compute_public_comparisons(results, lossless_tolerance=args.lossless_tolerance)
+    public_comparisons = [] if errors or run else compute_public_comparisons(results, lossless_tolerance=args.lossless_tolerance)
 
     # Strip verbose per-item score vectors only when requested; keep compact by default for `compare`.
     if args.omit_item_scores:
         for r in results:
-            r.pop("per_item_effective_scores", None)
+            for record in [r, *r.get("child_records", [])]:
+                record.pop("per_item_effective_scores", None)
 
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -7140,10 +7700,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "results": results,
         "comparisons": comparisons,
         "public_comparisons": public_comparisons,
+        "coverage_errors": errors,
     }
+    if manifest:
+        payload["workload_flags"] = [fl for _, fl in abba_arms] or [args.extra_args or ""]
+        payload["expected_manifest"] = manifest
     if isinstance(lock_info, Mapping):
         payload["lock_telemetry"] = dict(lock_info)
+    if run:
+        payload["pressure_window"] = pressure_window
+        return run.finish(payload)
     md = format_outcomes_markdown(results)
+    if errors:
+        md += "\n\nCoverage FAIL\n" + "\n".join(f"- {msg}" for msg in errors)
 
     if args.json_out:
         out_j = Path(args.json_out)
@@ -7160,14 +7729,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if r.get("status") == "failed"
         or (r.get("category") == 1 and r.get("status") == "ok" and retrieval_coverage_errors(r))
     ]
-    advisory = bool(getattr(args, "advisory_gates", False))
+    advisory = not manifest and bool(getattr(args, "advisory_gates", False))
     gate_failed = [] if advisory else [r for r in results if r.get("gate_verdict") in ("FAIL", "BLOCKED")]
-    is_subset = bool(args.smoke or args.max_items is not None)
+    is_subset = not manifest and bool(args.smoke or args.max_items is not None)
     comp_failed = [] if advisory else [
         c for c in comparisons
         if (c.get("verdict") == "FAIL" if is_subset else c.get("verdict") != "PASS")
     ]
-    return 1 if (failed or gate_failed or comp_failed) else 0
+    return 1 if (errors or failed or gate_failed or comp_failed) else 0
 
 
 def _cmd_parity_gate_v2(args: argparse.Namespace) -> int:
@@ -7291,6 +7860,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Comma-separated package names or groups (all, public, stock-mlx, coreml, ocr-families, vision)",
     )
+    rn.add_argument("--expected-manifest", help="Frozen expected workload IDs and ineligible routes (JSON)")
+    rn.add_argument("--arm", choices=ARMS, help="Role of a single-run workload report")
+    rn.add_argument("--workload-scenario", help="Scenario ID for native worker observations")
+    rn.add_argument("--workload-subtask", help="Subtask ID for native worker observations")
+    rn.add_argument("--option-pair", help="Comparison ID shared by both arms")
     rn.add_argument("--abba-compare", nargs="+", default=None, help="Two 'label:flags' arms for interleaved ABBA")
     rn.add_argument("--abba-rounds", type=int, default=2, help="Interleaved ABBA rounds when --abba-compare is set")
     rn.add_argument("--gate-profile", choices=("lossless", "quantized"), default="lossless")
@@ -7353,9 +7927,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rn.add_argument("--json-out", default=None)
     rn.add_argument("--markdown-out", default=None)
+    strict.options(rn)
     rn.set_defaults(func=_cmd_run)
 
     cp = sub.add_parser("compare", help="Compare two saved outcomes_*.json reports via Two-Gate promotion rules")
+    cp.add_argument("--expected-manifest", help="Require these exact workload IDs, including both arms")
     cp.add_argument("baseline", help="Path to baseline outcomes JSON")
     cp.add_argument("candidate", help="Path to candidate outcomes JSON")
     cp.add_argument("--gate-profile", choices=("lossless", "quantized"), default="lossless")
@@ -7365,7 +7941,17 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--host-mem-gb", type=float, default=None)
     cp.add_argument("--markdown", action="store_true", help="Render cross-chip/cross-family Markdown tables instead of JSON")
     cp.add_argument("--markdown-out", default=None, help="Optional path to write Markdown comparison tables")
+    strict.options(cp, live=False)
     cp.set_defaults(func=_cmd_compare)
+
+    q = sub.add_parser("qualify", help="Check a frozen workload slice against calibration and release criteria")
+    q.add_argument("--expected-manifest", required=True)
+    q.add_argument("--calibration", required=True, help="Baseline vs itself using the same ABBA schedule")
+    q.add_argument("--trial", required=True, help="Native baseline vs candidate ABBA JSON")
+    q.add_argument("--confirmation", help="Fresh trial confirming a timing regression")
+    q.add_argument("--parity", help="Greedy off/on token evidence for lossless drafting")
+    q.add_argument("--deterministic", help="Separate matched deterministic baseline results")
+    q.set_defaults(func=_cmd_qualify)
 
     pg = sub.add_parser(
         "parity-gate-v2",
@@ -7404,6 +7990,8 @@ def build_parser() -> argparse.ArgumentParser:
     wk.add_argument("--pplx-mlx-path", default=None)
     wk.add_argument("--max-coarse-tokens", type=int, default=None)
     wk.add_argument("--worker-out-file", default=None)
+    wk.add_argument("--qualify", action="store_true")
+    wk.add_argument("--policy-hash")
     wk.set_defaults(func=_run_worker_main)
     return p
 
@@ -7411,6 +7999,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd in ("run", "compare"):
+        strict.validate_mode(parser, args)
+    if args.cmd in ("run", "compare") and args.qualify:
+        try:
+            return int(args.func(args))
+        except (ValueError, OSError) as exc:
+            return strict.blocked(str(exc))
     return int(args.func(args))
 
 

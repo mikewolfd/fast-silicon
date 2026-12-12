@@ -27,6 +27,10 @@ and OpenAlex metadata checks).
 
 ---
 
+## Profiling every proposal
+
+Apply the [profiling guide](../apple-silicon-ml-optimizer/references/profiling.md) from the first hypothesis through validation. Predict how compute, weight traffic, cache and state scale at **B=1**, intermediate batches and **B>8**. Test multiple widths including 16 where safe. Explain skipped sizes and verify actual concurrency. Treat accuracy loss as a separate limit for each capability and judge each critical error independently. Apply each full-job peak to all fitting **8, 16, 24, 36 and 48 GB** budgets. Decide speed and memory separately for each workload and batch.
+
 ## Core First-Principles Axioms
 
 1. **State Size Dictates Recall Ceilings.** Every sequence mixer sits on a hard
@@ -269,7 +273,7 @@ mechanics; hand off cleanly across these boundaries:
 ## Rapid Triage Checklist (Before Any Research or Architecture Commit)
 
 1. **Have I checked the Dead-Ends Registry?** Confirm the idea is not an already-refuted pattern (e.g., unconstrained HC, naive PTQ on reasoning models, online discriminative PRM+MCTS, recursive synthetic replacement, or pure linear attention for exact copying).
-2. **Is the gain real at matched deployment cost?** Verify iso-FLOP (training) AND `valid_outputs/sec x blind_OOD_accuracy` (inference), accounting for KV/state bytes, communication overhead, and output token inflation.
+2. **Does the gain hold across batch sizes?** Match training compute or inference demand. Check held-out quality, correct work per second, latency and peak bytes at B=1 and multiple larger batches including B>8. Account for cache and state, communication and output length.
 3. **Are citations and numbers verified?** Never extrapolate from outdated baselines or unverified blog claims; ground every theoretical claim and benchmark comparison in verified primary papers in `references/`.
 4. **Is the smallest falsifiable test defined?** If a proposal cannot be tested cleanly at proxy scale with an explicit kill threshold, narrow the hypothesis before burning compute.
 5. **Post-win: is this genuinely original, or just solid engineering?** After a real win, ask whether anyone outside this codebase would care; if yes, spawn a subagent with `literature-search-arxiv` + `literature-search-openalex` for a `PROPOSAL`/`DENIAL` verdict *and* harvest new ideas and mistakes to learn from.

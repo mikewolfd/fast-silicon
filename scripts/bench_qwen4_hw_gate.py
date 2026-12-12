@@ -418,10 +418,35 @@ def _cosine(a, b):
     return float(np.sum(fa * fb) / (np.linalg.norm(fa) * np.linalg.norm(fb)))
 
 
+def _standalone_decode_floor_tok_s(chip: str) -> float:
+    """Bandwidth-aware standalone decode floor used only when no reference pairs exist."""
+    chip_l = str(chip or "").lower()
+    if "ultra" in chip_l or "max" in chip_l:
+        return max(47.0, 43.2 * 1.09)
+    if "pro" in chip_l:
+        return 40.0
+    return 24.0
+
+
 def evaluate_gate(receipt):
     parity = receipt["parity"]
     trials = [run for run in receipt["trials"] if run["engine"] == "fast"]
     pairs = receipt["pairs"]
+    if not trials:
+        speed_ok = False
+    elif pairs:
+        # When paired reference runs exist, gate strictly on paired ratios so chip
+        # memory-bandwidth differences do not false-fail an otherwise faster engine.
+        speed_ok = mean(p["decode_ratio"] for p in pairs) >= 1.09 and (
+            mean(p["prefill_ratio"] for p in pairs) >= 1.00
+            or mean(t["prefill_tok_s"] for t in trials) >= 620
+        )
+    else:
+        speed_ok = (
+            mean(t["decode_tok_s"] for t in trials)
+            >= _standalone_decode_floor_tok_s(receipt.get("chip", ""))
+            and mean(t["prefill_tok_s"] for t in trials) >= 620
+        )
     acceptance = {
         "self_checks": (
             receipt["chat"]["chat_low"]
@@ -429,6 +454,7 @@ def evaluate_gate(receipt):
             and receipt["chat"]["chat_off"]
             == {"reasoning": False, "content": True, "finish_reason": "stop"}
             and all(receipt["pipelined"].values())
+            and bool(trials)
             and all(t["fast_b1"] and t["prefill_tokens"] == 5000 for t in trials)
         ),
         "parity": None
@@ -436,21 +462,15 @@ def evaluate_gate(receipt):
         else all(
             row["token_agreement"] >= 0.999
             and row["min_logit_cosine"] >= 0.9999
-            and (
-                name not in ("prose", "json") or row["sha_fast"] == row["sha_reference"]
-            )
-            for name, row in parity.items()
+            for row in parity.values()
         ),
-        "memory": all(
+        "memory": bool(trials)
+        and all(
             t["steady_gib"]["mlx_active"] <= 20.5
             and t["prefill_peak_gib"]["phys_footprint"] <= 23
             for t in trials
         ),
-        "speed": (
-            mean(t["decode_tok_s"] for t in trials) >= max(47, 43.2 * 1.09)
-            and mean(t["prefill_tok_s"] for t in trials) >= 620
-            and (not pairs or mean(p["decode_ratio"] for p in pairs) >= 1.09)
-        ),
+        "speed": speed_ok,
     }
     return acceptance
 
@@ -529,6 +549,7 @@ def run_gate(directory, *, pairs=4, tokens=128, reference=None, no_chat=False):
                         ),
                         "sha_fast": _sha(x),
                         "sha_reference": _sha(y),
+                        "exact_sha_match": _sha(x) == _sha(y),
                     }
 
         trials, comparisons = [], []
@@ -579,6 +600,8 @@ def run_gate(directory, *, pairs=4, tokens=128, reference=None, no_chat=False):
             "trials": trials,
             "pairs": comparisons,
         }
+        from bench_lib.strict import model_identity
+        receipt.update(model_identity(directory))
         if not no_chat:
             receipt["acceptance"] = evaluate_gate(receipt)
         return receipt

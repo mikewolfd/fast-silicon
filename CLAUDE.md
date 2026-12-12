@@ -14,3 +14,5 @@ See [`AGENTS.md`](AGENTS.md) for the complete workspace layout, `fast-worker` mu
 5. **Keep `packages/fast-worker` pure Python stdlib:** Zero `mlx`, `numpy`, `fast_shared`, or third-party runtime imports so macOS and MLX-free Linux x86_64/ARM64 CI stay fast (`< 10 ms` bare import).
 6. **Verify before committing/pushing:** Run `make test-cpu`, `make guard`, and `make leak-check` (never commit absolute user home paths, tilde home shortcuts, or private hostnames—use `$HOME/...` in docs and `Path.home()` in code).
 7. **Respect active worktrees and hardware ceilings:** Keep wired UMA `<= 78–80%`, never `fork()` after Metal/Core ML init, never assume E-cores exist on M5 Pro/Max (`eff_cores == 0`), and isolate parallel changes in worktrees under `../.fs-wt/`.
+
+For every ML design or validation, follow [profiling and validation](AGENTS.md#profiling-and-validation). Cover B=1, intermediate batches and B>8. Apply capability limits before comparing speed and memory independently across all five budgets.
