@@ -396,6 +396,67 @@ def _paired_score_evidence(
     return compute_paired_se(*arrays), mismatch_reasons
 
 
+def _diagnostic_errors(baseline: Mapping[str, Any], candidate: Mapping[str, Any], prof: str) -> list[str]:
+    """Apply the same checks to each paired repeat, independent of timing and report order."""
+    left = baseline.get("child_records") or []
+    right = candidate.get("child_records") or []
+    if left or right:
+        base = {(r.get("cycle", 1), r.get("repeat")): r for r in left}
+        cand = {(r.get("cycle", 1), r.get("repeat")): r for r in right}
+        if len(base) != len(left) or len(cand) != len(right) or base.keys() != cand.keys():
+            return ["Gate1: duplicate or unmatched ABBA repeats"]
+        return [
+            f"cycle={cycle} repeat={repeat} {error}"
+            for (cycle, repeat), row in base.items()
+            for error in _diagnostic_errors(row, cand[cycle, repeat], prof)
+        ]
+
+    base_diag = baseline.get("diagnostics") if isinstance(baseline.get("diagnostics"), Mapping) else {}
+    cand_diag = candidate.get("diagnostics") if isinstance(candidate.get("diagnostics"), Mapping) else {}
+    base_repeats = int(base_diag.get("repeat_loop_count", 0) or 0)
+    cand_repeats = int(cand_diag.get("repeat_loop_count", 0) or 0)
+    base_fb = float(base_diag.get("mask_fallback_rate", 0.0) or 0.0)
+    cand_fb = float(cand_diag.get("mask_fallback_rate", 0.0) or 0.0)
+
+    reasons: list[str] = []
+    if prof == "lossless":
+        if cand_repeats > base_repeats:
+            reasons.append(f"Gate1(lossless) repeat_loop_count={cand_repeats} > baseline={base_repeats}")
+    else:
+        fb_limit = max(0.005, 2.0 * base_fb)
+        if cand_fb > fb_limit:
+            reasons.append(
+                f"Gate1(quantized) mask_fallback_rate={cand_fb:.4f} > limit {fb_limit:.4f} (baseline={base_fb:.4f})"
+            )
+
+    cand_pg2 = (
+        candidate.get("parity_gate_v2")
+        if isinstance(candidate.get("parity_gate_v2"), Mapping)
+        else (
+            cand_diag.get("parity_gate_v2")
+            if isinstance(cand_diag.get("parity_gate_v2"), Mapping)
+            else None
+        )
+    )
+    if cand_pg2 is not None:
+        if "passed" in cand_pg2:
+            pg2_ok = bool(cand_pg2["passed"])
+        else:
+            pg2_ok = str(cand_pg2.get("verdict") or "").strip().upper() == "PASS"
+        if not pg2_ok:
+            pg2_gates = cand_pg2.get("gates")
+            failed_sub: list[str] = []
+            if isinstance(pg2_gates, Mapping):
+                failed_sub = [str(k) for k, v in pg2_gates.items() if v is False]
+            if not failed_sub and isinstance(cand_pg2.get("failing_checks"), Sequence) and not isinstance(
+                cand_pg2.get("failing_checks"), (str, bytes)
+            ):
+                failed_sub = [str(x) for x in cand_pg2["failing_checks"]]
+            detail = ", ".join(failed_sub) if failed_sub else str(cand_pg2.get("verdict") or "FAIL")
+            reasons.append(f"Gate1(parity_gate_v2) failed: {detail}")
+    return reasons
+
+
 def evaluate_promotion_gates(
     baseline: Mapping[str, Any],
     candidate: Mapping[str, Any],
@@ -443,13 +504,6 @@ def evaluate_promotion_gates(
             baseline, candidate, base_effective_scores, cand_effective_scores,
         )
 
-    base_diag = baseline.get("diagnostics") if isinstance(baseline.get("diagnostics"), Mapping) else {}
-    cand_diag = candidate.get("diagnostics") if isinstance(candidate.get("diagnostics"), Mapping) else {}
-    base_repeats = int(base_diag.get("repeat_loop_count", 0) or 0)
-    cand_repeats = int(cand_diag.get("repeat_loop_count", 0) or 0)
-    base_fb = float(base_diag.get("mask_fallback_rate", 0.0) or 0.0)
-    cand_fb = float(cand_diag.get("mask_fallback_rate", 0.0) or 0.0)
-
     # Gate 1: Objective Quality Non-Inferiority
     quality_floor = -lossless_tolerance if prof == "lossless" else -0.010
     # A score exactly on the floor passes despite floating-point subtraction roundoff.
@@ -490,46 +544,9 @@ def evaluate_promotion_gates(
             quality_status = "FAIL"
             reasons.append(f"Gate1(quantized) quality regression: delta_S={delta_s:+.4f} < floor {quality_floor:+.4f}")
 
-    diagnostics_ok = True
-    if prof == "lossless":
-        if cand_repeats > base_repeats:
-            diagnostics_ok = False
-            reasons.append(f"Gate1(lossless) repeat_loop_count={cand_repeats} > baseline={base_repeats}")
-    else:
-        fb_limit = max(0.005, 2.0 * base_fb)
-        if cand_fb > fb_limit:
-            diagnostics_ok = False
-            reasons.append(
-                f"Gate1(quantized) mask_fallback_rate={cand_fb:.4f} > limit {fb_limit:.4f} (baseline={base_fb:.4f})"
-            )
-
-    cand_pg2 = (
-        candidate.get("parity_gate_v2")
-        if isinstance(candidate.get("parity_gate_v2"), Mapping)
-        else (
-            cand_diag.get("parity_gate_v2")
-            if isinstance(cand_diag.get("parity_gate_v2"), Mapping)
-            else None
-        )
-    )
-    if cand_pg2 is not None:
-        if "passed" in cand_pg2:
-            pg2_ok = bool(cand_pg2["passed"])
-        else:
-            pg2_ok = str(cand_pg2.get("verdict") or "").strip().upper() == "PASS"
-        if not pg2_ok:
-            diagnostics_ok = False
-            pg2_gates = cand_pg2.get("gates")
-            failed_sub: list[str] = []
-            if isinstance(pg2_gates, Mapping):
-                failed_sub = [str(k) for k, v in pg2_gates.items() if v is False]
-            if not failed_sub and isinstance(cand_pg2.get("failing_checks"), Sequence) and not isinstance(
-                cand_pg2.get("failing_checks"), (str, bytes)
-            ):
-                failed_sub = [str(x) for x in cand_pg2["failing_checks"]]
-            detail = ", ".join(failed_sub) if failed_sub else str(cand_pg2.get("verdict") or "FAIL")
-            reasons.append(f"Gate1(parity_gate_v2) failed: {detail}")
-
+    diagnostic_errors = _diagnostic_errors(baseline, candidate, prof)
+    diagnostics_ok = not diagnostic_errors
+    reasons.extend(diagnostic_errors)
     g1_ok = quality_status == "PASS" and diagnostics_ok
 
     coverage_ok = None
@@ -544,15 +561,22 @@ def evaluate_promotion_gates(
         reasons.extend(coverage_errors)
 
     # Gate 2: Unified Memory Headroom
-    mem_map = candidate.get("memory_4bucket_gb") if isinstance(candidate.get("memory_4bucket_gb"), Mapping) else None
-    guard_tripped = bool(cand_diag.get("device_guard_tripped", False))
-    g2_ok, ceiling_gb, combined_gb, mem_reasons = evaluate_memory_gate(
-        mem_map,
-        host_mem_gb=host_mem_gb,
-        max_host_fraction=max_host_fraction,
-        device_guard_tripped=guard_tripped,
-    )
-    reasons.extend(mem_reasons)
+    g2_ok = True
+    combined_gb = None
+    for row in (candidate, *candidate.get("child_records", [])):
+        diag = row.get("diagnostics") or {}
+        ok, ceiling_gb, peak, mem_reasons = evaluate_memory_gate(
+            row.get("memory_4bucket_gb"),
+            host_mem_gb=host_mem_gb,
+            max_host_fraction=max_host_fraction,
+            device_guard_tripped=bool(diag.get("device_guard_tripped", False)),
+        )
+        if peak is not None:
+            combined_gb = max(combined_gb, peak) if combined_gb is not None else peak
+        if not ok:
+            g2_ok = False
+            prefix = "" if row is candidate else f"cycle={row.get('cycle', 1)} repeat={row.get('repeat')} "
+            reasons.extend(prefix + msg for msg in mem_reasons)
 
     # Gate 3: Effective Outcome Throughput
     base_eot = float(baseline.get("effective_outcome_per_sec", 0.0))

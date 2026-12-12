@@ -1,0 +1,62 @@
+{
+  "expected": [
+    {
+      "scenario": "layout-conversion",
+      "subtask": "page",
+      "model": "x4v",
+      "interface": "_worker",
+      "route": "PureDocBench-EN(2)",
+      "chip": "Test",
+      "option_pair": "header",
+      "arm": "baseline",
+      "case": "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+      "cycle": 1,
+      "repeat": 1
+    },
+    {
+      "scenario": "layout-conversion",
+      "subtask": "page",
+      "model": "x4v",
+      "interface": "_worker",
+      "route": "PureDocBench-EN(2)",
+      "chip": "Test",
+      "option_pair": "header",
+      "arm": "baseline",
+      "case": "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+      "cycle": 1,
+      "repeat": 1
+    },
+    {
+      "scenario": "layout-conversion",
+      "subtask": "page",
+      "model": "x4v",
+      "interface": "_worker",
+      "route": "PureDocBench-EN(2)",
+      "chip": "Test",
+      "option_pair": "header",
+      "arm": "candidate",
+      "case": "03_legal_gov/05_legislation/legislation_002_EU_GDPR_Excerpt",
+      "cycle": 1,
+      "repeat": 1
+    },
+    {
+      "scenario": "layout-conversion",
+      "subtask": "page",
+      "model": "x4v",
+      "interface": "_worker",
+      "route": "PureDocBench-EN(2)",
+      "chip": "Test",
+      "option_pair": "header",
+      "arm": "candidate",
+      "case": "03_legal_gov/04_license_permit/license_permit_023_ATF_FFL_Audit",
+      "cycle": 1,
+      "repeat": 1
+    }
+  ],
+  "ineligible": [
+    {
+      "route": "line-text-only",
+      "reason": "No table structure"
+    }
+  ]
+}

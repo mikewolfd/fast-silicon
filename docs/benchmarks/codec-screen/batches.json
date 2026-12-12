@@ -1,0 +1,925 @@
+{
+  "scope": "16 short number-copy prompts, native and one layer of L5-R4, fresh process per width",
+  "deployment_approved": false,
+  "timed": false,
+  "runs": [
+    {
+      "host": {
+        "chip": "Apple M4 Pro",
+        "macos_ver": "26.6",
+        "mlx_ver": "0.32.4",
+        "capacity_bytes": 51539607552
+      },
+      "family": "qwen3",
+      "raw_sha256": "8dbffc19c681885e451ff7396d0ae65886f2ee8b29ccea89cd41d57e87d3e562",
+      "swap_delta_mib": 0.0,
+      "stages": {
+        "native-b1": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 8192
+          },
+          "peak_bytes": 3099151096,
+          "requested": 1,
+          "governor": [
+            [
+              1,
+              1
+            ]
+          ],
+          "single_token_widths": [
+            1
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "pack": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "layer": 0,
+          "peak_mlx_bytes": 166389984
+        },
+        "l5-b1": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 256,
+            "quantized_linear": 7936
+          },
+          "peak_bytes": 2906491448,
+          "requested": 1,
+          "governor": [
+            [
+              1,
+              1
+            ]
+          ],
+          "single_token_widths": [
+            1
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "native-b2": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 4096
+          },
+          "peak_bytes": 3322973136,
+          "requested": 2,
+          "governor": [
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ]
+          ],
+          "single_token_widths": [
+            2
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "l5-b2": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 128,
+            "quantized_linear": 3968
+          },
+          "peak_bytes": 3051522592,
+          "requested": 2,
+          "governor": [
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              2
+            ]
+          ],
+          "single_token_widths": [
+            2
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "native-b4": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 2048
+          },
+          "peak_bytes": 3784609104,
+          "requested": 4,
+          "governor": [
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ]
+          ],
+          "single_token_widths": [
+            4
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "l5-b4": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 64,
+            "quantized_linear": 1984
+          },
+          "peak_bytes": 3379530368,
+          "requested": 4,
+          "governor": [
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ],
+            [
+              4,
+              4
+            ]
+          ],
+          "single_token_widths": [
+            4
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "native-b8": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 1024
+          },
+          "peak_bytes": 4401139504,
+          "requested": 8,
+          "governor": [
+            [
+              8,
+              8
+            ],
+            [
+              8,
+              8
+            ],
+            [
+              8,
+              8
+            ]
+          ],
+          "single_token_widths": [
+            8
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "l5-b8": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 32,
+            "quantized_linear": 992
+          },
+          "peak_bytes": 3508423296,
+          "requested": 8,
+          "governor": [
+            [
+              8,
+              8
+            ],
+            [
+              8,
+              8
+            ],
+            [
+              8,
+              8
+            ]
+          ],
+          "single_token_widths": [
+            8
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "native-b16": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 512
+          },
+          "peak_bytes": 5071605744,
+          "requested": 16,
+          "governor": [
+            [
+              16,
+              16
+            ],
+            [
+              16,
+              16
+            ]
+          ],
+          "single_token_widths": [
+            16
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        },
+        "l5-b16": {
+          "pressure": {
+            "start": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            },
+            "end": {
+              "used_bytes": 5856821248,
+              "pageouts": 124596,
+              "swapouts": 447836
+            }
+          },
+          "calls": {
+            "l5": 16,
+            "quantized_linear": 496
+          },
+          "peak_bytes": 3933850216,
+          "requested": 16,
+          "governor": [
+            [
+              16,
+              16
+            ],
+            [
+              16,
+              16
+            ]
+          ],
+          "single_token_widths": [
+            16
+          ],
+          "rolling_slots": null,
+          "waves": null,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "705e3eed6297f6e50159decefcf0f880d2b79d6d17e713c3fab33f5cb2823446",
+          "checkpoint_config_sha256": "f3efc81b2ea8d96a45301037d3ccccbcccdef44a961845c87f286aaddbc6eaaa",
+          "snapshot_fingerprint": "5001481f83b36abcfc10598c713bbbed35e9082e78e716914e508e994ab61abc"
+        }
+      }
+    },
+    {
+      "host": {
+        "chip": "Apple M5",
+        "macos_ver": "27.2.1",
+        "mlx_ver": "0.32.5",
+        "capacity_bytes": 25769803776
+      },
+      "family": "gemma4",
+      "raw_sha256": "25692a7a6dc10e3cebc95e19cb0fc55df749097ac44a753bc404f3951f79cb90",
+      "swap_delta_mib": 0.0,
+      "stages": {
+        "native-b1": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 13686
+          },
+          "peak_bytes": 4001484160,
+          "requested": 1,
+          "governor": [
+            [
+              1,
+              1
+            ]
+          ],
+          "single_token_widths": [
+            1
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "pack": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "layer": 0,
+          "peak_mlx_bytes": 3468329442
+        },
+        "l5-b1": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 260,
+            "quantized_linear": 13426
+          },
+          "peak_bytes": 3927149976,
+          "requested": 1,
+          "governor": [
+            [
+              1,
+              1
+            ]
+          ],
+          "single_token_widths": [
+            1
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "native-b2": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 6886
+          },
+          "peak_bytes": 3969518832,
+          "requested": 2,
+          "governor": [
+            [
+              2,
+              2
+            ]
+          ],
+          "single_token_widths": [
+            2
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "l5-b2": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 132,
+            "quantized_linear": 6754
+          },
+          "peak_bytes": 3959131520,
+          "requested": 2,
+          "governor": [
+            [
+              2,
+              2
+            ]
+          ],
+          "single_token_widths": [
+            2
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "native-b4": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 3486
+          },
+          "peak_bytes": 4045917952,
+          "requested": 4,
+          "governor": [
+            [
+              4,
+              4
+            ]
+          ],
+          "single_token_widths": [
+            4
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "l5-b4": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 68,
+            "quantized_linear": 3418
+          },
+          "peak_bytes": 3949153640,
+          "requested": 4,
+          "governor": [
+            [
+              4,
+              4
+            ]
+          ],
+          "single_token_widths": [
+            4
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "native-b8": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 1786
+          },
+          "peak_bytes": 4045213488,
+          "requested": 8,
+          "governor": [
+            [
+              8,
+              8
+            ]
+          ],
+          "single_token_widths": [
+            8
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "l5-b8": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 36,
+            "quantized_linear": 1750
+          },
+          "peak_bytes": 4003696336,
+          "requested": 8,
+          "governor": [
+            [
+              8,
+              8
+            ]
+          ],
+          "single_token_widths": [
+            8
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "native-b16": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 0,
+            "quantized_linear": 1022
+          },
+          "peak_bytes": 4175384392,
+          "requested": 16,
+          "governor": [
+            [
+              16,
+              16
+            ]
+          ],
+          "single_token_widths": [
+            16
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        },
+        "l5-b16": {
+          "pressure": {
+            "start": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            },
+            "end": {
+              "used_bytes": 645529600,
+              "pageouts": 18559,
+              "swapouts": 9703132
+            }
+          },
+          "calls": {
+            "l5": 24,
+            "quantized_linear": 998
+          },
+          "peak_bytes": 4265021256,
+          "requested": 16,
+          "governor": [
+            [
+              16,
+              16
+            ]
+          ],
+          "single_token_widths": [
+            16
+          ],
+          "rolling_slots": null,
+          "waves": 1,
+          "items": 16,
+          "matches": 16,
+          "correct": true,
+          "token_hash": "fafc140c8d104f58790b89c2eddb8918f6e08daef8fc65d047900860491882a1",
+          "checkpoint_config_sha256": "e996bc6f3887d18d1176438680b17c24e988576d5c15a43ccf3a482a737a8f7e",
+          "snapshot_fingerprint": "d1c77674908eb49faf204d0b067d78a9f1674acd9fc23c54a4908561ac2e568a"
+        }
+      }
+    }
+  ]
+}

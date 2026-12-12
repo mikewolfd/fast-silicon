@@ -1,0 +1,48 @@
+{
+  "pilot1": {
+    "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "layers": 1,
+    "sha256": {
+      "e8_layer_00.safetensors": "c1cd755edead8c65aa4a32ff340dc1becbe25ebc79d4beb30e12edb6ea0cb7f1",
+      "l5_layer_00.safetensors": "51744a1c58369ea393cccb0df72aabaf7e4455f56880edebbb197817a9a199d3"
+    },
+    "peak_mlx_bytes": 2559049764,
+    "swap": 0.0,
+    "pressure": {
+      "start": {
+        "used_bytes": 653918208,
+        "pageouts": 15122,
+        "swapouts": 9703132
+      },
+      "end": {
+        "used_bytes": 653918208,
+        "pageouts": 15122,
+        "swapouts": 9703132
+      }
+    },
+    "invalid": null
+  },
+  "chunk1": {
+    "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "layers": 1,
+    "sha256": {
+      "e8_layer_00.safetensors": "c1cd755edead8c65aa4a32ff340dc1becbe25ebc79d4beb30e12edb6ea0cb7f1",
+      "l5_layer_00.safetensors": "51744a1c58369ea393cccb0df72aabaf7e4455f56880edebbb197817a9a199d3"
+    },
+    "peak_mlx_bytes": 838860880,
+    "swap": 0.0,
+    "pressure": {
+      "start": {
+        "used_bytes": 645529600,
+        "pageouts": 15673,
+        "swapouts": 9703132
+      },
+      "end": {
+        "used_bytes": 645529600,
+        "pageouts": 15673,
+        "swapouts": 9703132
+      }
+    },
+    "invalid": null
+  }
+}

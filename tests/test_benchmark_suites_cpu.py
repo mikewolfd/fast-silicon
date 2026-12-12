@@ -1914,20 +1914,30 @@ def test_cat5_cross_family_and_m4_vs_m5_rates(tmp_path: Path, capsys: pytest.Cap
     m4_json = tmp_path / "m4_ocr.json"
     m5_json = tmp_path / "m5_ocr.json"
     md_file = tmp_path / "m4_vs_m5.md"
-    m4_json.write_text(
-        json.dumps({"environment": {"chip": "Apple M4 Pro", "mem_gb": 48.0}, "dataset_lock_sha256": "abc", "results": m4_rows}),
-        encoding="utf-8",
-    )
-    m5_json.write_text(
-        json.dumps({"environment": {"chip": "Apple M5", "mem_gb": 24.0}, "dataset_lock_sha256": "abc", "results": m5_rows}),
-        encoding="utf-8",
-    )
+    def write_reports(baseline, candidate):
+        for path, chip, memory, rows in (
+            (m4_json, "Apple M4 Pro", 48.0, baseline),
+            (m5_json, "Apple M5", 24.0, candidate),
+        ):
+            path.write_text(json.dumps({
+                "environment": {"chip": chip, "mem_gb": memory}, "dataset_lock_sha256": "abc", "results": rows,
+            }), encoding="utf-8")
 
+    write_reports(m4_rows, m5_rows)
+    assert out.main(["compare", str(m4_json), str(m5_json), "--min-eot-ratio", "0.0"]) == 1
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["verdict"] == "FAIL"
+    for arm in ("baseline", "candidate"):
+        assert any(arm in msg and "public-deepseek-ocr2-mlx-vlm" in msg and "skipped" in msg
+                   for msg in incomplete["coverage_errors"])
+
+    eligible = {"fast-ocr", "public-glm-ocr-mlx-vlm", "public-rapidocr"}
+    write_reports([r for r in m4_rows if r["package"] in eligible], [r for r in m5_rows if r["package"] in eligible])
     rc_json = out.main(["compare", str(m4_json), str(m5_json), "--min-eot-ratio", "0.0", "--markdown-out", str(md_file)])
     assert rc_json == 0
     cmp_payload = json.loads(capsys.readouterr().out)
     assert cmp_payload["verdict"] == "PASS"
-    assert len(cmp_payload["comparisons"]) == 3  # skipped package cleanly ignored
+    assert len(cmp_payload["comparisons"]) == 3
     fast_cmp = next(c for c in cmp_payload["comparisons"] if c["package"] == "fast-ocr")
     assert fast_cmp["baseline_chip"] == "Apple M4 Pro"
     assert fast_cmp["candidate_chip"] == "Apple M5"
@@ -4285,3 +4295,566 @@ def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu(
     assert 'use_neon_ret = not bool(getattr(extra, "pure_numpy_retrieval", False))' in src
     assert 'speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None)' in src
     assert 'model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None' in src
+
+
+def test_qwen4_hw_gate_evaluate_gate_paired_ratio_and_parity_cpu() -> None:
+    """fs-7mci: evaluate_gate uses cosine+agreement parity and paired speed ratios."""
+    q4_gate = _load_script("test_fs_7mci_q4_gate_eval", "bench_qwen4_hw_gate.py")
+
+    base_receipt = {
+        "chip": "Apple M4 Pro",
+        "chat": {
+            "chat_low": {"reasoning": True, "content": True, "finish_reason": "stop"},
+            "chat_off": {"reasoning": False, "content": True, "finish_reason": "stop"},
+        },
+        "pipelined": {"prose": True},
+        "parity": {
+            "prose": {
+                "token_agreement": 0.9995,
+                "min_logit_cosine": 0.99995,
+                "sha_fast": "aaa",
+                "sha_reference": "bbb",
+                "exact_sha_match": False,
+            },
+            "json": {
+                "token_agreement": 1.0,
+                "min_logit_cosine": 0.99999,
+                "sha_fast": "ccc",
+                "sha_reference": "ccc",
+                "exact_sha_match": True,
+            },
+        },
+        "trials": [
+            {
+                "engine": "fast",
+                "fast_b1": True,
+                "prefill_tokens": 5000,
+                "decode_tok_s": 44.5,
+                "prefill_tok_s": 610.0,
+                "steady_gib": {"mlx_active": 18.2},
+                "prefill_peak_gib": {"phys_footprint": 21.4},
+            }
+        ],
+        "pairs": [{"pair": 1, "decode_ratio": 1.14, "prefill_ratio": 1.06}],
+    }
+    acc = q4_gate.evaluate_gate(base_receipt)
+    assert acc == {"self_checks": True, "parity": True, "memory": True, "speed": True}
+
+    # Fails parity when token_agreement or min_logit_cosine drops below threshold
+    bad_parity = dict(base_receipt, parity={"prose": {"token_agreement": 0.98, "min_logit_cosine": 0.99999}})
+    assert q4_gate.evaluate_gate(bad_parity)["parity"] is False
+
+    # Fails paired speed when decode_ratio < 1.09 even if absolute tok/s is high
+    bad_ratio = dict(
+        base_receipt,
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=55.0, prefill_tok_s=700.0)],
+        pairs=[{"pair": 1, "decode_ratio": 1.04, "prefill_ratio": 1.05}],
+    )
+    assert q4_gate.evaluate_gate(bad_ratio)["speed"] is False
+
+    # Standalone (no pairs) uses BW-aware chip decode floor + >= 620 prefill floor
+    standalone_m5 = dict(
+        base_receipt,
+        chip="Apple M5",
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=28.0, prefill_tok_s=650.0)],
+        pairs=[],
+    )
+    assert q4_gate.evaluate_gate(standalone_m5)["speed"] is True
+    standalone_pro_slow = dict(
+        base_receipt,
+        chip="Apple M4 Pro",
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=35.0, prefill_tok_s=650.0)],
+        pairs=[],
+    )
+    assert q4_gate.evaluate_gate(standalone_pro_slow)["speed"] is False
+
+
+def test_codec_flags_forward_only_to_supported_qwen4_engine(tmp_path):
+    out = _load_script("test_codec_flags", "benchmark_outcomes.py")
+
+    class Engine:
+        def __init__(self, **kwargs):
+            pass
+
+    for name in ("e8", "l5", "xort"):
+        extra = out._parse_extra_flags([f"--{name}-dir", str(tmp_path)])
+        kw, _ = out._build_qwen4_engine_kwargs(extra, home=tmp_path, local_files_only=True,
+                                                batch_sz=1, host_mem_gb=48, engine_cls=Engine)
+        assert kw[f"{name}_dir"] == tmp_path
+        for package in ("fast-qwen3", "fast-gemma4"):
+            if name == "l5":
+                out._check_codec_package(package, extra)
+            else:
+                with pytest.raises(ValueError, match="unsupported"):
+                    out._check_codec_package(package, extra)
+        with pytest.raises(FileNotFoundError, match="Missing"):
+            out._build_qwen4_engine_kwargs(
+                out._parse_extra_flags([f"--{name}-dir", str(tmp_path / "absent")]),
+                home=tmp_path, local_files_only=True, batch_sz=1, host_mem_gb=48, engine_cls=Engine,
+            )
+
+
+def test_strict_arm_options_reject_ambiguity():
+    out = _load_script("test_qualified_arms", "benchmark_outcomes.py")
+    shared = "--batch-size 1 --fp32-router"
+    for arms in (
+        [("a", "")], [("a", ""), ("b", ""), ("c", "")], [("a", ""), ("a", "")],
+        [("a", ""), ("b", "--not-a-flag")], [("a", ""), ("b", "--no-fp32-router")],
+        [("a", ""), ("b", "--batch-size=4")], [("a", ""), ("b", "--mtp off --mtp on")],
+    ):
+        with pytest.raises(ValueError):
+            out._paired_flags(shared, arms, [])
+    assert out._paired_flags(shared, [("a", ""), ("b", "--batch-size=4")], ["batch-size"]) == {
+        "a": shared, "b": "--batch-size=4 --fp32-router",
+    }
+
+
+@pytest.fixture()
+def strict_runners(tmp_path, monkeypatch):
+    """Capture the real coordinator argv. Fake only the process boundary, lock and host."""
+    from contextlib import contextmanager
+    import shlex
+
+    out = _load_script("benchmark_outcomes", "benchmark_outcomes.py")
+    hard = _load_script("test_qualification_hardest", "benchmark_hardest.py")
+    strict = out.strict
+    monkeypatch.setattr(strict, "host_metadata", lambda: dict(capacity_bytes=24_000_000_000, mem_gb=24, brand="test"))
+    monkeypatch.setattr(strict.pressure, "sample", lambda: dict(used_bytes=0, pageouts=0, swapouts=0))
+    config = strict.config_hash(out._parse_extra_flags(["--model-dir", "model root", "--kv-mode", "bf16", "--indexer-mode", "bf16", "--batch-size", "1"]))
+    workload = strict.workload_hash(
+        SimpleNamespace(tier="tier1", slice="medium-2m", max_items=None),
+        out.load_lockfile(None)[1], out._resolve_gauntlet_slice("medium-2m")[2],
+    )
+    suite = {"package": "fast-qwen4", "suite_id": "cat4", "item_ids": ["case1", "case2"],
+             "source_ids": ["source1", "source2"], "backend": "mlx", "guidance": "on"}
+    manifest = {
+        "version": 1, "workload_hash": workload, "capacity_bytes": 24_000_000_000,
+        "limit_bytes": 19_200_000_000, "arms": {"base": config, "test": config},
+        "repeats": 2, "baseline": "base",
+        "suites": [{**suite, "slice_hash": strict.fingerprint([suite["item_ids"], suite["source_ids"]]),
+                    "min_score": 1, "max_loss": 0}],
+    }
+    frozen, report = tmp_path / "frozen.json", tmp_path / "report.json"
+    state = SimpleNamespace(manifest=manifest, report=report, calls=[], variant="", swap=0, candidate_batch=1)
+
+    @contextmanager
+    def lock(*args, **kw):
+        telemetry = {}
+        yield telemetry
+        telemetry.update(swap_delta_mib=state.swap, finalized=True)
+
+    def worker(cmd, **kwargs):
+        launch = json.loads(report.read_text())["launches"][-1]
+        args = out.build_parser().parse_args(cmd[2:])
+        assert args.qualify and launch["config_label"] == args.worker_label
+        assert launch["expected"][0]["suite_id"] == "cat4"
+        assert "returncode" not in launch
+        extra = out._parse_extra_flags(shlex.split(args.worker_extra_flags), qualify=True)
+        assert extra.model_dir == "model root"
+        assert extra.batch_size == (state.candidate_batch if args.worker_label == "test" else 1)
+        state.calls.append(args.worker_label)
+        row = {"diagnostics": {**suite, "arm_label": args.worker_label}, "package": args.worker_package,
+               "config_label": args.worker_label + "_llg_on", "status": "ok", "gate_verdict": "PASS",
+               "n_items": 2, "per_item_effective_scores": [1, 1], "objective_score_e2e": 1, "wall_sec": 1,
+               "peak_bytes": 17_000_000_000, "swap_delta_mib": 0}
+        strict.observe(row, extra, workload)
+        if "snapshot_fingerprint" in manifest:
+            row.update(strict.model_identity(extra.model_dir))
+        result = {"returncode": 0, "status": "ok", "payload": {"records": [row]}, "timed_out": False}
+        if state.variant == "load":
+            result.update(returncode=1, status="failed", payload=None,
+                          stderr_tail="FileNotFoundError: Missing e8_manifest.json")
+        elif state.variant == "timeout":
+            result.update(returncode=-9, status="timeout", payload=None, timed_out=True)
+        elif state.variant in ("skip", "bad_skip"):
+            result.update(returncode=3, status="skipped")
+            if state.variant == "skip":
+                row.update(status="skipped", gate_verdict="SKIP")
+        elif state.variant == "late_crash":
+            result.update(returncode=1, status="failed")
+        elif state.variant == "empty":
+            result.update(payload={"records": []})
+        elif state.variant == "missing_peak":
+            row.pop("peak_bytes")
+        return result
+
+    monkeypatch.setattr(out, "run_isolated_json_worker", worker)
+    monkeypatch.setattr(out, "_hw_lock", lock)
+    monkeypatch.setattr(hard, "_outer_gpu_lock", lock)
+    for runner in (out, hard):
+        monkeypatch.setattr(runner, "collect_env_telemetry", lambda: {"mem_gb": 24})
+        monkeypatch.setattr(runner, "check_system_quiescence", lambda: [])
+    flags = ["--qualify", "--qualification-manifest", str(frozen)]
+
+    def live(hardest, *more):
+        frozen.write_text(json.dumps(manifest))
+        state.calls.clear()
+        tool, prefix = (hard, ["--profile", "medium-2m"]) if hardest else (out, ["run", "--slice", "medium-2m"])
+        candidate = "test:" if state.candidate_batch == 1 else f"test:--batch-size={state.candidate_batch}"
+        return tool.main([*prefix, *flags, "--packages", "fast-qwen4", "--cooldown-sec", "0",
+                          "--json-out", str(report), "--extra-args=--model-dir 'model root' --kv-mode bf16 --indexer-mode bf16 --batch-size 1",
+                          "--abba-compare", candidate, "base:", *more])
+
+    def replay(path=report):
+        frozen.write_text(json.dumps(manifest))
+        return [out.main(["compare", str(path), str(path), *flags]),
+                hard.main(["--compare-only", str(path), str(path), *flags])]
+
+    state.live, state.replay, state.hard = live, replay, hard
+    return state
+
+
+@pytest.mark.parametrize("hardest", [False, True])
+@pytest.mark.parametrize(("variant", "status", "reason"), [
+    ("", "PASS", ""), ("load", "FAIL", "load"), ("timeout", "FAIL", "timeout"),
+    ("late_crash", "FAIL", "nonzero_exit"), ("bad_skip", "FAIL", "inconsistent_skip"),
+    ("skip", "BLOCKED", "required_skip"), ("empty", "FAIL", "worker"),
+    ("missing_peak", "UNRESOLVED", "invalid_peak_bytes"),
+])
+def test_qualification_live_and_replay(strict_runners, hardest, variant, status, reason):
+    case = strict_runners
+    case.variant = variant
+    assert case.live(hardest) == int(bool(variant))
+    doc = json.loads(case.report.read_text())
+    assert doc["qualification"]["status"] == status
+    assert reason in str(doc["qualification"]["reasons"])
+    if not variant:
+        assert case.calls == ["base", "test", "test", "base"]
+        assert [r["repeat"] for r in doc["results"]] == [1, 1, 2, 2]
+    if variant in ("late_crash", "bad_skip"):
+        assert doc["results"][0]["gate_verdict"] == "PASS"
+        assert doc["results"][0]["returncode"] in (1, 3)
+    if variant in ("timeout", "load"):
+        assert doc["results"][0]["affected_keys"] == doc["launches"][0]["expected"]
+    assert case.replay() == [int(bool(variant))] * 2
+
+
+def test_qualification_replay_coverage_and_legacy_timeout(strict_runners, capsys):
+    case = strict_runners
+    assert case.live(False) == 0
+    original = case.report.read_text()
+    for mutate in (
+        lambda d: d.update(results=[]), lambda d: d["results"].pop(),
+        lambda d: d["results"][0].update(gate_verdict="INFO"),
+        lambda d: d["results"][0].pop("per_item_effective_scores"),
+        lambda d: d["results"][1]["source_ids"].reverse(),
+        lambda d: d["results"][2].update(peak_bytes=22_000_000_000),
+        lambda d: d["results"][3].update(objective_score_e2e=0.5, per_item_effective_scores=[0, 1]),
+        lambda d: d.update(smoke=True), lambda d: d.update(advisory_gates=True),
+        lambda d: d["launches"][0].update(config_label="test"),
+        lambda d: d["lock_telemetry"].update(swap_delta_mib=0.01),
+    ):
+        changed = json.loads(original)
+        mutate(changed)
+        case.report.write_text(json.dumps(changed))
+        assert case.replay() == [1, 1]
+    # Sanitized shape of the ignored 48 GB receipt, including a timeout
+    # without a suite identity and a failed extra check after successful rows.
+    legacy = {"results": [{"package": "fast-qwen4", "category": 4, "benchmark": "qwen4-cat4",
+                           "status": "ok", "gate_verdict": "PASS"},
+                          {"package": "fast-qwen4", "status": "failed", "error": "timeout after 600s",
+                           "gate_verdict": "FAIL"}],
+              "extra_suites": [{"name": "qwen4-hw-gate", "returncode": 1, "status": "failed"}]}
+    case.report.write_text(json.dumps(legacy))
+    capsys.readouterr()
+    assert case.replay() == [1, 1]
+    output = capsys.readouterr().out
+    for reason in ('"status": "FAIL"', "unattributed failure timeout", "qwen4-hw-gate extra process failed"):
+        assert output.count(reason) >= 2
+
+
+@pytest.mark.parametrize(("parity", "status"), [(True, "PASS"), (None, "BLOCKED"), (False, "FAIL"),
+                                                 ("missing", "BLOCKED")])
+def test_qualification_extra_acceptance(strict_runners, monkeypatch, parity, status):
+    case = strict_runners
+    case.manifest["required_checks"] = {"qwen4-hw-gate": ["parity"]}
+    import hashlib
+    monkeypatch.chdir(case.report.parent)
+    monkeypatch.setattr(case.hard.strict, "REPO_ROOT", case.report.parent)
+    Path("model root").mkdir()
+    Path("model root/config.json").write_text("{}")
+    digest = case.manifest["checkpoint_config_sha256"] = hashlib.sha256(b"{}").hexdigest()
+    case.manifest.update(case.hard.strict.model_identity("model root"))
+    acceptance = dict(self_checks=True, memory=True, speed=True)
+    if parity != "missing":
+        acceptance["parity"] = parity
+    receipt = {"acceptance": acceptance, "checkpoint_config_sha256": digest,
+               "snapshot_fingerprint": case.manifest["snapshot_fingerprint"],
+               "parity": {name: {"token_agreement": 1, "min_logit_cosine": 1}
+                          for name in ("prose", "json", "5k_grounded", "low_think_math")},
+               "trials": [{"pair": 1, "engine": name, "fast_b1": name == "fast", "prefill_tokens": 5000,
+                           "prefill_seconds": 10, "prefill_tok_s": 500, "decode_tokens": count,
+                           "decode_seconds": 1, "decode_tok_s": count,
+                           "steady_gib": {"mlx_active": 1}, "prefill_peak_gib": {"phys_footprint": 2}}
+                          for name, count in (("fast", 44), ("reference", 40))],
+               "pairs": [{"pair": 1, "decode_ratio": 1.1, "prefill_ratio": 1}],
+               "pipelined": {"pipelined_prose": True, "pipelined_5k_grounded": True},
+               "chat": {f"chat_{k}": {"reasoning": k == "low", "content": True, "finish_reason": "stop"}
+                        for k in ("low", "off")}}
+    fast, reference = receipt["trials"]
+    receipt["trials"] = [dict(trial, pair=i) for i in range(1, 5)
+                         for trial in ((fast, reference) if i % 2 else (reference, fast))]
+    receipt["pairs"] = [dict(receipt["pairs"][0], pair=i) for i in range(1, 5)]
+
+    def gate(cmd, **kwargs):
+        assert cmd[cmd.index("--pairs") + 1] == "4"
+        return SimpleNamespace(returncode=0, stdout=json.dumps(receipt), stderr="")
+
+    monkeypatch.setattr(case.hard, "run_extra_process", gate)
+    assert case.live(True, "--include-qwen4-gate") == int(status != "PASS")
+    assert json.loads(case.report.read_text())["qualification"]["status"] == status
+    assert case.replay() == [int(status != "PASS")] * 2
+    if status == "PASS":
+        original = case.report.read_text()
+        for mutate in (
+            lambda d: d["pipelined"].pop("pipelined_prose"),
+            lambda d: d["pipelined"].update(pipelined_prose="false"),
+            lambda d: d["trials"].pop(),
+            lambda d: d.update(trials=d["trials"][:-2], pairs=d["pairs"][:-1]),
+            lambda d: d["trials"][1].update(decode_seconds=2),
+            lambda d: d["pairs"][0].update(decode_ratio=1.5),
+        ):
+            saved = json.loads(original)
+            mutate(saved["extra_suites"][0]["receipt"])
+            case.report.write_text(json.dumps(saved))
+            assert case.replay() == [1, 1]
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_qualification_marks_mismatched_mtp_before_launch(strict_runners, required):
+    case = strict_runners
+    out = sys.modules["benchmark_outcomes"]
+    case.candidate_batch = 4
+    case.manifest["arms"]["test"] = out.strict.config_hash(
+        out._parse_extra_flags(["--model-dir", "model root", "--kv-mode", "bf16", "--indexer-mode", "bf16", "--batch-size", "4"])
+    )
+    if required:
+        case.manifest["suites"].append({**case.manifest["suites"][0], "suite_id": "mtp"})
+    else:
+        case.manifest["excluded_suites"] = ["mtp"]
+    assert case.live(True, "--arm-override", "batch-size",
+                     "--include-qwen4-rung2", "--qwen4-rung2-suites", "mtp") == int(required)
+    doc = json.loads(case.report.read_text())
+    assert doc["non_comparable"] == ["mtp"]
+    assert case.calls == ["base", "test", "test", "base"]
+    assert doc["qualification"]["status"] == ("BLOCKED" if required else "PASS")
+    assert case.replay() == [int(required)] * 2
+
+
+@pytest.mark.parametrize("hardest", [False, True])
+def test_qualification_uses_finalized_swap_and_rejects_smoke(strict_runners, hardest):
+    case = strict_runners
+    case.swap = 0.25
+    assert case.live(hardest) == 1
+    assert "positive_lock_swap" in json.loads(case.report.read_text())["qualification"]["reasons"]
+    for flag in ("--smoke", "--advisory-gates"):
+        assert case.live(hardest, flag) == 1
+        assert not case.calls
+
+
+@pytest.mark.parametrize("hardest", [True, False])
+def test_qualification_pressure_stops_and_replay_rejects(strict_runners, monkeypatch, hardest):
+    case = strict_runners
+    points = iter([0, 0, 1, 1])
+    monkeypatch.setattr(case.hard.strict.pressure, "sample",
+                        lambda: dict(used_bytes=0, swapouts=next(points), pageouts=0))
+    assert case.live(hardest) == 1
+    assert case.calls == ["base"]
+    assert "paging_activity" in str(json.loads(case.report.read_text())["qualification"]["reasons"])
+    assert case.replay() == [1, 1]
+
+
+def test_qualification_rejects_ignored_flags(strict_runners):
+    for flag in ("--backend gpu", "--kv-i8", "--no-kv-i8", "--ane-profile fast"):
+        with pytest.raises(ValueError, match="unsupported"):
+            strict_runners.hard.strict.check_package_flags("fast-qwen4", flag)
+
+
+@pytest.mark.parametrize("candidate_slots", [2, 8, 16])
+def test_qualification_independent_decisions_and_dispatch_replay(strict_runners, candidate_slots):
+    from fast_shared.outcome_eval.qualification import policy_hash, qwen4_policy
+
+    case = strict_runners
+    strict = case.hard.strict
+    assert case.live(False) == 0
+    doc = json.loads(case.report.read_text())
+    frozen = doc["qualification_manifest"]
+    names = ["liquidai_extraction", "bfcl_v3"]
+    policy = qwen4_policy(names, blind=True, speed_tie_fraction=.01, memory_tie_bytes=1000)
+    expected = {"layers": 1, "overlays": {}, "backends": ["mlx"], "offload_ratio": 0}
+    doc["observed_host"].update(chip="test-chip", machine="arm64", macos_ver="27", mlx_ver="0.32")
+    frozen["tool_check"] = "exact-json-arguments-v1"
+    frozen.update(request_digests=["a" * 64, "b" * 64], policy=policy, policy_hash=policy_hash(policy), inputs_hash="cases", snapshot_fingerprint="snap",
+                  checkpoint_config_sha256="cfg", execution={"base": expected, "test": expected}, host=doc["observed_host"])
+    suite = frozen["suites"][0]
+    ids = [str(i) for i in range(800)]
+    slices = [name for name in names for _ in range(400)]
+    suite.update(item_ids=ids, source_ids=ids, slice_ids=slices, min_score=0, max_loss=0.01,
+                 slice_hash=strict.fingerprint([ids, ids]))
+    for row, launch in zip(doc["results"], doc["launches"], strict=True):
+        cfg = row["worker_config"]
+        candidate = row["config_label"] == "test"
+        slots = candidate_slots if candidate else 1
+        cfg.update(batch_size=slots, gdn_state_mode="fp32", fp32_router=True, mtp="off")
+        peak = (12 if candidate else 17) * 10**9
+        digest = strict.fingerprint(cfg)
+        frozen["arms"][row["config_label"]] = digest
+        launch.update(config_hash=digest, policy_hash=frozen["policy_hash"])
+        launch["expected"][0]["slice_hash"] = suite["slice_hash"]
+        row.update(config_hash=digest, slice_hash=suite["slice_hash"], snapshot_fingerprint="snap",
+                   checkpoint_config_sha256="cfg", policy_hash=frozen["policy_hash"], n_items=len(ids),
+                   item_ids=ids, source_ids=ids, per_item_effective_scores=[1] * len(ids),
+                   wall_sec=11 if candidate else 10, peak_bytes=peak, close_lifetime_bytes=peak,
+                   memory_4bucket_gb={"peak_combined_with_model_mapped_bytes": peak, "mapped_available": True})
+        admission = dict(requested_slots=slots, configured_slots=slots, active_slots=slots,
+                         post_governor_slots=slots, kv_mode="bf16", indexer_mode="bf16",
+                         gdn_state_mode="fp32", gdn_layers={"0": "fp32"})
+        trace = dict(wired_limit_bytes=18_000_000_000, cold_expert_offload_ratio=0, errors=[], fallbacks=[],
+                     admissions=[admission], dispatch=[
+                         dict(phase=phase, layer=0, backend="mlx", codec="native", projection="switch",
+                              calls=1, path="qmm") for phase in ("prefill", "decode")])
+        measurements = {"mapped_available": True, "four_bucket_v6": {"peak_combined_with_model_mapped_bytes": peak}}
+        phases = dict.fromkeys(("after_load", "after_warmup", "after_workload"), measurements)
+        row["diagnostics"].update(slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
+                                  executions=[dict(trace, request_digest=h) for h in frozen["request_digests"]],
+                                  memory_phases=phases, fp32_router=True, effective_mtp_loaded=False, device_guard_armed=True,
+                                  critical_substitutions=dict.fromkeys(names, 0),
+                                  critical_case_ids={name: [] for name in names}, inputs_hash="cases",
+                                  case_outputs=ids.copy(), output_hash=strict.fingerprint(ids),
+                                  num_mask_fallbacks=0, device_guard_tripped=False)
+    report = strict.check(frozen, doc)
+    assert report["status"] == "PASS", report["reasons"]
+    assert not report["deployment_approved"]
+    decisions = {(d["bucket_gb"], d["optimization"]): d["winner"] for d in report["ranking"]["decisions"]}
+    assert len(decisions) == 10
+    assert decisions[8, "speed"] is None
+    assert decisions[16, "speed"] == "test"
+    assert decisions[24, "speed"] == "base"
+    assert decisions[24, "memory"] == "test"
+    from fast_shared.runtime_lessons import shadow_codec_choice
+
+    opts = dict(manifest_hash=strict.fingerprint(frozen), workload_hash=frozen["workload_hash"], policy_hash=frozen["policy_hash"], host=frozen["host"],
+                supported_backends=["mlx"], snapshot_fingerprint="snap", available_configs=frozen["arms"].values(),
+                live_limit_bytes=32 * 2**30 * 78 // 100)
+    for (bucket, optimization), winner in decisions.items():
+        preview = shadow_codec_choice(report, bucket_gb=bucket, optimization=optimization, **opts)
+        assert preview["selected"] == winner
+        assert preview["deployment_approved"] is False
+    for change, reason in (
+        ({"live_limit_bytes": 64 * 2**30 * 78 // 100}, "memory"),
+        ({"live_limit_bytes": 12 * 10**9 - 1}, "live_limit"),
+        ({"supported_backends": []}, "unsupported_backend"),
+        ({"available_configs": []}, "missing_weights"),
+        ({"host": {**opts["host"], "mlx_ver": "older"}}, "incompatible_evidence"),
+        ({"profile": "interactive"}, "incompatible_evidence"),
+        ({"manifest_hash": strict.fingerprint({**frozen, "inputs_hash": "changed"})}, "incompatible_evidence"),
+        ({"loaded_config": "old", "active_requests": 2}, "drain_before_reload"),
+    ):
+        assert shadow_codec_choice(report, bucket_gb=24, optimization="memory",
+                                   **{**opts, **change})["reason"] == reason
+    assert shadow_codec_choice({**report, "ranking_hash": "stale"}, bucket_gb=24, optimization="speed",
+                               **opts)["reason"] == "invalidate_table"
+    case.manifest.update(frozen)
+    case.report.write_text(json.dumps(doc))
+    assert case.replay() == [0, 0]
+    for mutate in (
+        lambda d: d.pop("tool_check"),
+        lambda d: d["executions"][0].update(request_digest="c" * 64),
+        lambda d: d["executions"].reverse(),
+        lambda d: d["executions"][0]["dispatch"].pop(),
+        lambda d: d["executions"][0]["dispatch"][0].update(codec="e8"),
+        lambda d: d["executions"][0]["dispatch"][0].update(backend="cpu"),
+        lambda d: d["executions"][0]["admissions"][0].update(active_slots=candidate_slots // 2),
+        lambda d: d["executions"][0]["admissions"][0].update(indexer_mode="auto"),
+        lambda d: d["executions"][0].update(fallbacks=["BF16"]),
+        lambda d: d.update(inputs_hash="other"),
+        lambda d: d["case_outputs"].reverse(),
+        lambda d: d.update(critical_case_ids={names[0]: ["401"], names[1]: []},
+                           critical_substitutions={names[0]: 1, names[1]: 0}),
+    ):
+        changed = json.loads(json.dumps(doc))
+        mutate(changed["results"][1]["diagnostics"])
+        case.report.write_text(json.dumps(changed))
+        assert case.replay() == [1, 1]
+
+def test_qualification_replay_keeps_disagreements_independent(strict_runners):
+    summarize = strict_runners.hard.strict.replay_summary
+
+    def report(winner):
+        row = dict(bucket_gb=24, optimization="speed", status="PASS", winner=winner)
+        return dict(status="PASS", ranking=dict(decisions=[row]))
+
+    a, b = report("l5"), report("e8")
+    result = summarize([a, b])
+    assert summarize([b, a]) == result
+    assert result["status"] == "UNRESOLVED" and "ranking" not in result
+    assert summarize([a, a])["status"] == "PASS"
+
+def test_qualification_uses_exact_capacity_while_legacy_keeps_nominal_limit(monkeypatch):
+    from fast_shared import hw_check
+
+    out = _load_script("outcome_peak_units", "benchmark_outcomes.py")
+    capacity = 24 * 2**30
+    monkeypatch.setattr(hw_check, "host_phys_memory_bytes", lambda **kw: capacity)
+    memory = dict(peak_combined_with_model_mapped_bytes=20_000_000_000, peak_combined_with_model_mapped_gb=20)
+    args = dict(package="fast-qwen4", category=4, config_label="q", benchmark="test",
+                valid_flags=[True], item_scores=[1], wall_sec=1, diagnostics={},
+                memory_4bucket_gb=memory, sub_benchmarks={}, host_mem_gb=24)
+    assert out._build_record(**args)["gate_verdict"] == "FAIL"
+    assert out._build_record(**args, qualify=True)["gate_verdict"] == "PASS"
+    memory["peak_combined_with_model_mapped_bytes"] = capacity * 80 // 100 + 1
+    assert out._build_record(**args, qualify=True)["gate_verdict"] == "FAIL"
+    memory["peak_combined_with_model_mapped_bytes"] -= 1
+    assert out._build_record(**args, qualify=True)["gate_verdict"] == "PASS"
+    args["diagnostics"]["device_guard_tripped"] = True
+    assert out._build_record(**args, qualify=True)["gate_verdict"] == "FAIL"
+
+
+def test_qualification_replay_requires_explicit_mode(strict_runners, capsys):
+    case = strict_runners
+    assert case.live(False) == 0
+    path = str(case.report)
+    out = _load_script("test_codec_replay", "benchmark_outcomes.py")
+    capsys.readouterr()
+    for runner, mode in [(out, "compare"), (case.hard, "--compare-only")]:
+        assert runner.main([mode, path, path]) == 1
+        assert "--qualify" in capsys.readouterr().out
+        with pytest.raises(SystemExit) as exc:
+            runner.main([mode, path, path, "--qualification-manifest", "codec.json"])
+        assert exc.value.code == 2
+        assert "--qualify" in capsys.readouterr().err
+
+
+def test_codec_replay_refuses_embedded_workload_plan(strict_runners, capsys):
+    case = strict_runners
+    assert case.live(False) == 0
+    report = json.loads(case.report.read_text())
+    report["expected_manifest"] = {"expected": []}
+    case.report.write_text(json.dumps(report))
+    capsys.readouterr()
+    assert case.replay() == [1, 1]
+    assert capsys.readouterr().out.count("workload manifest") >= 2
+
+
+def test_hardest_cannot_skip_embedded_workload_plan(tmp_path, capsys):
+    hard = _load_script("test_workload_replay", "benchmark_hardest.py")
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps({"expected_manifest": {"expected": []}, "results": []}))
+    assert hard.main(["--compare-only", str(path), str(path)]) == 1
+    assert "benchmark_outcomes compare" in capsys.readouterr().out
+
+
+def test_dense_canary_governor_is_optional_and_restored():
+    canary = _load_script("test_dense_governor", "dense_codec_canary.py")
+    admissions = []
+    with canary.observe_governor(SimpleNamespace(), admissions):
+        assert admissions == []
+
+    def adapt(slots):
+        return SimpleNamespace(b_slots=min(2, slots))
+
+    engine = SimpleNamespace(_memory_governor=SimpleNamespace(adapt=adapt))
+    with canary.observe_governor(engine, admissions):
+        assert engine._memory_governor.adapt(4).b_slots == 2
+    assert admissions == [[4, 2]]
+    assert engine._memory_governor.adapt is adapt

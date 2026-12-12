@@ -1,0 +1,228 @@
+{
+  "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+  "source": "oQ4e-mtp",
+  "experts": [
+    0,
+    37,
+    127,
+    255
+  ],
+  "rows": 32,
+  "results": [
+    {
+      "layer": 0,
+      "projection": "gate",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "68243be66a9ee57dfd8023ae016fd04e82bd51a08209de126ac97528e55cdb7f",
+      "packed_bytes": 106496,
+      "source_energy": 202.23017742298543,
+      "error_energy": 5.6126026881393045
+    },
+    {
+      "layer": 0,
+      "projection": "gate",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "68243be66a9ee57dfd8023ae016fd04e82bd51a08209de126ac97528e55cdb7f",
+      "packed_bytes": 98304,
+      "source_energy": 202.23017742298543,
+      "error_energy": 6.96028939214403
+    },
+    {
+      "layer": 0,
+      "projection": "up",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "edfd22c6f4105c0299eaf58f42691e9b490941b27e7729a5d50e10babe33065e",
+      "packed_bytes": 106496,
+      "source_energy": 193.8092599241063,
+      "error_energy": 5.426763572613709
+    },
+    {
+      "layer": 0,
+      "projection": "up",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "edfd22c6f4105c0299eaf58f42691e9b490941b27e7729a5d50e10babe33065e",
+      "packed_bytes": 98304,
+      "source_energy": 193.8092599241063,
+      "error_energy": 6.686385080128492
+    },
+    {
+      "layer": 0,
+      "projection": "down",
+      "codec": "e8",
+      "elements": 65536,
+      "source_sha256": "ee96148ebe3cf2ea2519b6938920107d9a33911066597cbf853ebf3c7fc692fc",
+      "packed_bytes": 26624,
+      "source_energy": 43.85802386049181,
+      "error_energy": 1.219271264213603
+    },
+    {
+      "layer": 0,
+      "projection": "down",
+      "codec": "l5",
+      "elements": 65536,
+      "source_sha256": "ee96148ebe3cf2ea2519b6938920107d9a33911066597cbf853ebf3c7fc692fc",
+      "packed_bytes": 24576,
+      "source_energy": 43.85802386049181,
+      "error_energy": 1.5075346598463195
+    },
+    {
+      "layer": 19,
+      "projection": "gate",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "7a3a1a66964df11da4fa411f2786668a1079ca792d82b99859c7a1f3a2ec4635",
+      "packed_bytes": 106496,
+      "source_energy": 176.7189019434154,
+      "error_energy": 4.939220950356685
+    },
+    {
+      "layer": 19,
+      "projection": "gate",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "7a3a1a66964df11da4fa411f2786668a1079ca792d82b99859c7a1f3a2ec4635",
+      "packed_bytes": 98304,
+      "source_energy": 176.7189019434154,
+      "error_energy": 6.0895749036937
+    },
+    {
+      "layer": 19,
+      "projection": "up",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "efb9fa5aedd75d4066497e94b41bc7ffbb8aad90e6c9b37bc795271aa14be3b5",
+      "packed_bytes": 106496,
+      "source_energy": 186.99654183350503,
+      "error_energy": 5.239538343332242
+    },
+    {
+      "layer": 19,
+      "projection": "up",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "efb9fa5aedd75d4066497e94b41bc7ffbb8aad90e6c9b37bc795271aa14be3b5",
+      "packed_bytes": 98304,
+      "source_energy": 186.99654183350503,
+      "error_energy": 6.4454144224979695
+    },
+    {
+      "layer": 19,
+      "projection": "down",
+      "codec": "e8",
+      "elements": 65536,
+      "source_sha256": "c6cda3122b31946de3fde773d4a626d90c747fe57018ef6d588c3f4b0d7447ce",
+      "packed_bytes": 26624,
+      "source_energy": 43.87273685447872,
+      "error_energy": 1.229360637604259
+    },
+    {
+      "layer": 19,
+      "projection": "down",
+      "codec": "l5",
+      "elements": 65536,
+      "source_sha256": "c6cda3122b31946de3fde773d4a626d90c747fe57018ef6d588c3f4b0d7447ce",
+      "packed_bytes": 24576,
+      "source_energy": 43.87273685447872,
+      "error_energy": 1.519544086156595
+    },
+    {
+      "layer": 39,
+      "projection": "gate",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "387dc098e1fae80f52262e3975c7fda3be622cf5ab26f44430af78ce7bf6a4e2",
+      "packed_bytes": 106496,
+      "source_energy": 207.05655477009714,
+      "error_energy": 5.775240246788599
+    },
+    {
+      "layer": 39,
+      "projection": "gate",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "387dc098e1fae80f52262e3975c7fda3be622cf5ab26f44430af78ce7bf6a4e2",
+      "packed_bytes": 98304,
+      "source_energy": 207.05655477009714,
+      "error_energy": 7.150385858154327
+    },
+    {
+      "layer": 39,
+      "projection": "up",
+      "codec": "e8",
+      "elements": 262144,
+      "source_sha256": "42df1f4f5046226397a338b451fbfb6e22db01367acb1530cc63e9502220cf9e",
+      "packed_bytes": 106496,
+      "source_energy": 213.94117929693311,
+      "error_energy": 6.007527373672929
+    },
+    {
+      "layer": 39,
+      "projection": "up",
+      "codec": "l5",
+      "elements": 262144,
+      "source_sha256": "42df1f4f5046226397a338b451fbfb6e22db01367acb1530cc63e9502220cf9e",
+      "packed_bytes": 98304,
+      "source_energy": 213.94117929693311,
+      "error_energy": 7.387140536252804
+    },
+    {
+      "layer": 39,
+      "projection": "down",
+      "codec": "e8",
+      "elements": 65536,
+      "source_sha256": "359fcb7225390af52fb4a36e29d16a8c3316e76c664ca60070faa6666dba9a48",
+      "packed_bytes": 26624,
+      "source_energy": 57.033953183330595,
+      "error_energy": 1.6069690879521659
+    },
+    {
+      "layer": 39,
+      "projection": "down",
+      "codec": "l5",
+      "elements": 65536,
+      "source_sha256": "359fcb7225390af52fb4a36e29d16a8c3316e76c664ca60070faa6666dba9a48",
+      "packed_bytes": 24576,
+      "source_energy": 57.033953183330595,
+      "error_energy": 1.966267494832557
+    }
+  ],
+  "peak_mlx_bytes": 155279456,
+  "swap": 0.0,
+  "pressure": {
+    "start": {
+      "used_bytes": 653918208,
+      "pageouts": 15122,
+      "swapouts": 9703132
+    },
+    "end": {
+      "used_bytes": 653918208,
+      "pageouts": 15122,
+      "swapouts": 9703132
+    }
+  },
+  "invalid": null,
+  "schema": "qwen4-expert-screen-v1",
+  "chip": "Apple M5",
+  "capacity_bytes": 25769803776,
+  "diagnostic_only": true,
+  "source_precision": "Affine 4-bit with group size 64",
+  "sampling": "32 evenly spaced rows per projection and expert",
+  "summary": {
+    "e8": {
+      "weights": 1769472,
+      "packed_bytes": 718848,
+      "bits_per_weight": 3.25,
+      "normalized_squared_error": 0.027956250251463734
+    },
+    "l5": {
+      "weights": 1769472,
+      "packed_bytes": 663552,
+      "bits_per_weight": 3.0,
+      "normalized_squared_error": 0.034486562665395105
+    }
+  }
+}

@@ -76,6 +76,9 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_gaad_ovis_qwen4_mtp_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
+		packages/fast-shared/tests/test_evidence_cpu.py \
+		packages/fast-shared/tests/test_qualification_cpu.py \
+		packages/fast-qwen4/tests/test_codec_execution_cpu.py \
 		packages/fast-shared/tests/test_parity_gate_v2_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
 		packages/fast-shared/tests/test_reapo_harness_cpu.py \
@@ -360,9 +363,14 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_playbook_compiler_hist11_cpu.py \
 		tests/test_bench_cat6_and_setup_cpu.py \
 		tests/test_setup_all_cpu.py \
+		tests/test_supervised_cpu.py \
+		tests/test_arrivals_cpu.py \
+		tests/test_bench_observations_cpu.py \
+		tests/test_qwen4_actions_cpu.py tests/test_qwen4_startup_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \
 		tests/test_step7_coreml_ane_rank_mtp_wiring_cpu.py \
 		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \
+		tests/test_workload_outcomes_cpu.py tests/test_workload_qualification_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_benchmark_hardest_cpu.py \
 		tests/test_bench_lib_w10_cpu.py \

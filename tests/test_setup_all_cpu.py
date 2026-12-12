@@ -402,3 +402,25 @@ def test_setup_all_decision_models_multifunction_and_ocr_plan_cpu(tmp_path: Path
     assert ocr_plan_hit.has_pending is False
 
 
+
+
+def test_shared_sync_preserves_local_validators(tmp_path, monkeypatch):
+    from scripts import sync_from_siblings as sync
+
+    src = tmp_path / "src" / "fast-shared"
+    dst = tmp_path / "dst" / "fast-shared"
+    owned = sync.MONOREPO_OWNED["fast-shared"]
+    for rel in owned:
+        path = dst / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local")
+    conflict = "src/fast_shared/outcome_eval/evidence.py"
+    (src / conflict).parent.mkdir(parents=True)
+    (src / conflict).write_text("obsolete")
+    (dst / "remove.py").write_text("stale")
+    (src / "new.py").write_text("new")
+    monkeypatch.setattr(sync, "list_clean_files", lambda _: [conflict, "new.py"])
+    for check in (True, False):
+        assert sync.sync_package(src, dst, check=check) == (1, 1, 0)
+        assert all((dst / rel).read_text() == "local" for rel in owned)
+        assert (dst / "remove.py").exists() == check

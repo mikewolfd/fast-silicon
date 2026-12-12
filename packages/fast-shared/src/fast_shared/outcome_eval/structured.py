@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from decimal import Decimal
 from functools import lru_cache
 import json
 import math
@@ -806,7 +807,7 @@ def _bfcl_norm_str(val: str) -> str:
     return s
 
 
-def _bfcl_value_matches(pred_val: Any, allowed_vals: Sequence[Any]) -> bool:
+def _bfcl_value_matches(pred_val: Any, allowed_vals: Sequence[Any], *, exact: bool = False) -> bool:
     for cand in allowed_vals:
         if cand is None and pred_val is None:
             return True
@@ -815,16 +816,21 @@ def _bfcl_value_matches(pred_val: Any, allowed_vals: Sequence[Any]) -> bool:
                 return True
             continue
         if isinstance(cand, (int, float)) and not isinstance(cand, bool):
-            if isinstance(pred_val, (int, float)) and not isinstance(pred_val, bool):
+            if exact:
+                if type(pred_val) in (int, float, Decimal) and Decimal(str(pred_val)) == Decimal(str(cand)):
+                    return True
+            elif isinstance(pred_val, (int, float)) and not isinstance(pred_val, bool):
                 if abs(float(pred_val) - float(cand)) <= 1e-5 * max(1.0, abs(float(cand))):
                     return True
             continue
         if isinstance(cand, str):
-            if isinstance(pred_val, str) and (pred_val == cand or _bfcl_norm_str(pred_val) == _bfcl_norm_str(cand)):
+            if isinstance(pred_val, str) and (
+                pred_val == cand or (not exact and _bfcl_norm_str(pred_val) == _bfcl_norm_str(cand))
+            ):
                 return True
             continue
         if isinstance(cand, list) and isinstance(pred_val, list):
-            if len(cand) == len(pred_val) and all(_bfcl_value_matches(pv, [cv]) for pv, cv in zip(pred_val, cand)):
+            if len(cand) == len(pred_val) and all(_bfcl_value_matches(pv, [cv], exact=exact) for pv, cv in zip(pred_val, cand)):
                 return True
             continue
         if isinstance(cand, Mapping) and isinstance(pred_val, Mapping):
@@ -840,7 +846,7 @@ def _bfcl_value_matches(pred_val: Any, allowed_vals: Sequence[Any]) -> bool:
                         nested_ok = False
                         break
                     continue
-                if not _bfcl_value_matches(pred_val[k], nested_allowed):
+                if not _bfcl_value_matches(pred_val[k], nested_allowed, exact=exact):
                     nested_ok = False
                     break
             if nested_ok:
@@ -886,6 +892,8 @@ def _bfcl_single_call_matches(
     gold_entry: Mapping[str, Any],
     allowed_params_by_func: Mapping[str, set[str]],
     declared_names: Sequence[str] = (),
+    *,
+    exact_arguments: bool = False,
 ) -> bool:
     if len(gold_entry) != 1:
         return False
@@ -895,6 +903,8 @@ def _bfcl_single_call_matches(
     if not _bfcl_func_name_matches(pred_name, gold_name, declared_names):
         return False
 
+    if exact_arguments and not pred_kwargs.keys() <= gold_params.keys():
+        return False
     schema_params = (
         allowed_params_by_func.get(gold_name)
         or allowed_params_by_func.get(pred_name)
@@ -913,7 +923,7 @@ def _bfcl_single_call_matches(
             if not optional:
                 return False
             continue
-        if not _bfcl_value_matches(pred_kwargs[param], allowed_list):
+        if not _bfcl_value_matches(pred_kwargs[param], allowed_list, exact=exact_arguments):
             return False
     return True
 
@@ -924,6 +934,7 @@ def check_bfcl_ast_match(
     functions: Sequence[Mapping[str, Any]] | None = None,
     *,
     is_irrelevance: bool = False,
+    exact_arguments: bool = False,
 ) -> bool:
     """Verify BFCL v3 AST call equivalence (unordered parallel calls + ``irrelevance`` abstention)."""
     if is_irrelevance:
@@ -949,7 +960,9 @@ def check_bfcl_ast_match(
     compat = np.zeros((m, m), dtype=np.float64)
     for r, (pn, pk) in enumerate(pred_calls):
         for c, g_entry in enumerate(ground_truth):
-            if _bfcl_single_call_matches(pn, pk, g_entry, allowed_params, declared_names=declared_names):
+            if _bfcl_single_call_matches(
+                pn, pk, g_entry, allowed_params, declared_names=declared_names, exact_arguments=exact_arguments,
+            ):
                 compat[r, c] = 1.0
     r_ind, c_ind = linear_sum_assignment_max(compat)
     return int(round(float(np.sum(compat[r_ind, c_ind])))) == m

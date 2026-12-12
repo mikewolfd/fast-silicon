@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -977,31 +976,11 @@ def run_subprocess_with_killpg(
     env: Mapping[str, str] | None = None,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``cmd`` in its own process group and SIGKILL the entire group on timeout."""
-    argv = [str(part) for part in cmd]
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd) if cwd is not None else None,
-        env=dict(env) if env is not None else None,
-        stdin=subprocess.PIPE if input_text is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out_s, err_s = proc.communicate(input=input_text, timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        proc.communicate()
-        raise
-    return subprocess.CompletedProcess(argv, int(proc.returncode or 0), out_s, err_s)
+    """Reap nested public reference workers on exit, timeout or cancellation."""
+    from fast_shared.bench import run_supervised_process
+
+    return run_supervised_process([str(part) for part in cmd], cwd=cwd, env=env,
+                                  timeout=timeout_sec, input_text=input_text)
 
 
 def run_public_baseline(

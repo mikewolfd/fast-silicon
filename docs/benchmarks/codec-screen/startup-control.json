@@ -1,0 +1,217 @@
+{
+  "chip": "M5",
+  "diagnostic_only": true,
+  "deployment_approved": false,
+  "load_attempted": false,
+  "source": "b94e925a",
+  "snapshot_fingerprint": "7b8c7367cd504ebd81931b30a44a90b249adec23caa68195e7683676cdf74513",
+  "config_sha256": "8bba34b6e1de72d0c1f3bf350d4e24379e9443bf75c03e3ffcc641d2d8973fc4",
+  "index_sha256": "f9ee3f3968bc95d3b30fe86ea11dc5434c5214643f1c67db0cdbe386751df7fe",
+  "receipts": {
+    "control": {
+      "worker_sha256": "d2a811bddceb6b6fb0f06c4eb08c17f365275af69c9d1edffefad5f62bcea562",
+      "report_sha256": "06fd933be4b4ff0bcbff2fc2530cb3d7515dec228c51a3d986578c8305ef7efa",
+      "start_contenders": 0,
+      "during_contended_ticks": 0,
+      "during_total_ticks": 6,
+      "categories": [],
+      "free_uma_start_gib": 19.91,
+      "strict": true,
+      "evictions": 0,
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "wired": {
+        "samples": 48,
+        "unavailable": 0,
+        "peak_bytes": 2029617152,
+        "limit_bytes": 20100446945
+      }
+    },
+    "residency": {
+      "worker_sha256": "2412b1d780d767cbc6a14c7411cced2dfea36bd558e9ee559ef2ae33e3bfb54a",
+      "report_sha256": "a8c74fc72ef39184025c81aaa443d51fb5e270583b2d8f43898aa1bdd95720af",
+      "start_contenders": 0,
+      "during_contended_ticks": 1,
+      "during_total_ticks": 1,
+      "categories": [
+        "os_indexing_or_backup"
+      ],
+      "free_uma_start_gib": 19.845,
+      "strict": true,
+      "evictions": 0,
+      "counters": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "wired": {
+        "samples": 6,
+        "unavailable": 0,
+        "peak_bytes": 2080931840,
+        "limit_bytes": 20100446945
+      }
+    }
+  },
+  "page_bytes": 16384,
+  "free_bytes": 8061534208,
+  "non_speculative_free_bytes": 7888846848,
+  "file_backed_bytes": 12187713536,
+  "checkpoint_residency_bytes": 9604579328,
+  "modified_flags": 0,
+  "residency_read_bytes": 16384,
+  "expert_values": 32212254720,
+  "expert_packed_code_bytes": 12079595520,
+  "minimum_code_gap_vs_raw_free_bytes": 4018061312,
+  "active_native_mlx_bytes": 16680262272,
+  "prior_mlx_gap_vs_raw_free_bytes": 8618728064,
+  "history": {
+    "m5-load": {
+      "sha256": "a335bbfcf2ff264559bd426b13856550ec285a5dad644982efa5e402f4c7ac1e",
+      "free_start_bytes": 13216088064,
+      "file_backed_start_bytes": 7274610688,
+      "first_below_512_mib": null,
+      "end": "loaded",
+      "free_end_bytes": 480821248,
+      "active_mlx_bytes": 16680262272,
+      "pageouts": 107,
+      "swapouts": 0
+    },
+    "m5-intent1": {
+      "sha256": "8444c5865f257a556c96b366de9fb9f75c004a4014e772018469611516a7796d",
+      "free_start_bytes": 16700014592,
+      "file_backed_start_bytes": 3832135680,
+      "first_below_512_mib": null,
+      "end": "loaded",
+      "free_end_bytes": 499400704,
+      "active_mlx_bytes": 16680262272,
+      "pageouts": 109,
+      "swapouts": 0
+    },
+    "m5-intent-transfer1": {
+      "sha256": "44d59f544c7d600f32eb4fd66def4ab789985c5158848420434c193c58b08698",
+      "free_start_bytes": 17534779392,
+      "file_backed_start_bytes": 3339157504,
+      "first_below_512_mib": null,
+      "end": "loaded",
+      "free_end_bytes": 346013696,
+      "active_mlx_bytes": 16680262272,
+      "pageouts": 125,
+      "swapouts": 0
+    },
+    "m5-phase-native": {
+      "sha256": "786af1e3584517bfd28532fcb9e947e252d148b4357098d5117121e14460b449",
+      "free_start_bytes": 13339672576,
+      "file_backed_start_bytes": 7189069824,
+      "first_below_512_mib": "materialize.layers.9",
+      "end": "materialize.layers.18",
+      "free_end_bytes": 351567872,
+      "active_mlx_bytes": 9279988436,
+      "pageouts": 213,
+      "swapouts": 0
+    },
+    "m5-phase-uncached": {
+      "sha256": "e7fc60c22bb756b6e608988d6a456bd06d1f0a0d60d3d73bcde31a8383e25c37",
+      "free_start_bytes": 9602859008,
+      "file_backed_start_bytes": 10959175680,
+      "first_below_512_mib": "materialize.layers.17",
+      "end": "materialize.layers.17",
+      "free_end_bytes": 283639808,
+      "active_mlx_bytes": 8927577088,
+      "pageouts": 4,
+      "swapouts": 0
+    }
+  },
+  "integrated_control": {
+    "source": "672686d1",
+    "report_sha256": "cfdedc62fdc443b69004e8ec838e897ead90bff232d6bb6e931d7ef022513391",
+    "worker_sha256": "8b706adb3d72f586c0e90888445543605ee6cc8936ce5a13d98c39110c3f4149",
+    "scheduler_available_gib": 19.916,
+    "strict": true,
+    "evictions": 0,
+    "contended_ticks": 0,
+    "total_ticks": 6,
+    "counters": {
+      "start": {
+        "used_bytes": 645529600,
+        "pageouts": 19117,
+        "swapouts": 9703132
+      },
+      "end": {
+        "used_bytes": 645529600,
+        "pageouts": 19117,
+        "swapouts": 9703132
+      }
+    },
+    "wired": {
+      "samples": 51,
+      "unavailable": 0,
+      "peak_bytes": 2027634688,
+      "limit_bytes": 20100446945
+    },
+    "phases": 69,
+    "free_bytes": 4495785984,
+    "file_backed_bytes": 15762046976,
+    "speculative_bytes": 172982272,
+    "shard_sample_io_delta_bytes": {
+      "read": 0,
+      "written": 0
+    },
+    "residency": {
+      "shards": [
+        {
+          "file": "model-00001-of-00007.safetensors",
+          "size": 5000135784,
+          "resident_pages": 0
+        },
+        {
+          "file": "model-00002-of-00007.safetensors",
+          "size": 5000135846,
+          "resident_pages": 0
+        },
+        {
+          "file": "model-00003-of-00007.safetensors",
+          "size": 5006826041,
+          "resident_pages": 112188
+        },
+        {
+          "file": "model-00004-of-00007.safetensors",
+          "size": 5060956511,
+          "resident_pages": 271271
+        },
+        {
+          "file": "model-00005-of-00007.safetensors",
+          "size": 5049960244,
+          "resident_pages": 202758
+        },
+        {
+          "file": "model-00006-of-00007.safetensors",
+          "size": 5049960230,
+          "resident_pages": 0
+        },
+        {
+          "file": "model-00007-of-00007.safetensors",
+          "size": 687867807,
+          "resident_pages": 0
+        }
+      ],
+      "resident_bytes": 9604579328
+    }
+  }
+}

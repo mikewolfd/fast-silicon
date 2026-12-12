@@ -1510,6 +1510,62 @@ def _resolve_host_profile(
     )
 
 
+def shadow_codec_choice(
+    verdict: Mapping[str, Any], *, optimization: str, bucket_gb: int, live_limit_bytes: int,
+    workload_hash: str, policy_hash: str, host: Mapping[str, str], supported_backends: Iterable[str],
+    available_configs: Iterable[str], snapshot_fingerprint: str, manifest_hash: str, profile: str = "offline",
+    loaded_config: str | None = None, active_requests: int = 0,
+) -> dict[str, Any]:
+    """Preview a strictly validated decision without changing any engine or admitting a request.
+
+    The caller supplies the tighter live cap after applying the existing governor.
+    History remains unchanged when pressure rises. An alternate pack requires a new engine.
+    """
+    import hashlib
+    import json
+
+    if optimization not in ("speed", "memory") or bucket_gb not in (8, 16, 24, 36, 48):
+        raise ValueError("invalid optimization or budget bucket")
+    result = {"optimization": optimization, "bucket_gb": bucket_gb, "selected": None,
+              "reason": "unqualified", "deployment_approved": False}
+    ranking = verdict.get("ranking")
+    if (verdict.get("status") != "PASS" or not isinstance(ranking, Mapping)
+            or ranking.get("version") != 1 or ranking.get("status") != "PASS"
+            or not ranking.get("evidence_id") or verdict.get("scope") != "offline_comparison"):
+        return result
+    digest = hashlib.sha256(json.dumps(ranking, sort_keys=True, separators=(",", ":"),
+                                       allow_nan=False).encode()).hexdigest()
+    if digest != verdict.get("ranking_hash"):
+        return {**result, "reason": "invalidate_table"}
+    result["evidence_id"] = ranking["evidence_id"]
+    if (not manifest_hash or ranking.get("manifest_hash") != manifest_hash
+            or ranking.get("workload_hash") != workload_hash or ranking.get("policy_hash") != policy_hash
+            or profile != "offline" or ranking.get("profile") != profile
+            or not snapshot_fingerprint or snapshot_fingerprint != ranking.get("snapshot_fingerprint")
+            or any(not host.get(k) or host[k] != ranking["execution_host"].get(k)
+                   for k in ("chip", "macos_ver", "mlx_ver", "machine"))):
+        return {**result, "reason": "incompatible_evidence"}
+    matching = [row for row in ranking["decisions"]
+                if row["bucket_gb"] == bucket_gb and row["optimization"] == optimization]
+    if len(matching) != 1 or matching[0]["status"] != "PASS":
+        return result
+    decision = matching[0]
+    arm = decision["winner"]
+    if not arm or arm not in decision["eligible"]:
+        return result
+    fit = ranking["fits"][arm]
+    if not set(ranking["backends"][arm]).issubset(supported_backends):
+        return {**result, "reason": "unsupported_backend"}
+    if fit["config_hash"] not in available_configs:
+        return {**result, "reason": "missing_weights"}
+    if (not isinstance(live_limit_bytes, int) or isinstance(live_limit_bytes, bool)
+            or fit["peak_bytes"] > min(live_limit_bytes, decision["cap_bytes"])):
+        return {**result, "reason": "live_limit"}
+    if loaded_config is not None and fit["config_hash"] != loaded_config:
+        return {**result, "reason": "drain_before_reload" if active_requests else "reload_required"}
+    return {**result, "selected": arm, "config_hash": fit["config_hash"], "reason": decision["basis"]}
+
+
 class DynamicSiliconPolicy:
     """Unified per-host + per-call Apple Silicon runtime execution policy.
 
@@ -2290,6 +2346,7 @@ class HostMemorySnapshot:
     uma_fraction: float
     host_headroom_fraction: float
     source: str
+    wired_bytes: int | None = None
 
     @property
     def host_mem_gb(self) -> float:
@@ -2516,6 +2573,9 @@ def sample_host_memory() -> HostMemorySnapshot:
         uma_fraction=uma_frac,
         host_headroom_fraction=headroom_frac,
         source="mach_host_statistics64" if (vm_kr == 0 and task_kr == 0) else "mach_partial",
+        # vm_statistics64.wire_count is the fourth natural_t. Preserve failed samples.
+        wired_bytes=(struct.unpack_from("<I", vm_raw, 12)[0] * page_size
+                     if vm_kr == 0 and page_kr == 0 and vm_cnt.value >= 4 else None),
     )
 
 
