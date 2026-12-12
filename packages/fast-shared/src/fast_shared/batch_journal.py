@@ -10,7 +10,6 @@ Outputs are pinned until their batch records are deleted.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -178,7 +177,8 @@ class BatchJournal:
         self._owner = _private_fd(self._dir / "writer.lock", os.O_RDWR | os.O_CREAT)
         try:
             try:
-                fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                from fast_shared.gpu_queue import acquire_exclusive_fd
+                acquire_exclusive_fd(self._owner)
             except BlockingIOError as exc:
                 raise JournalError("Batch journal already has a writer") from exc
             path = self._dir / "journal.sqlite3"

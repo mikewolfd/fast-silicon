@@ -350,3 +350,38 @@ def test_legacy_worker_can_start_local_input_only_once(tmp_path, monkeypatch):
         child_identity({"_worker": ident}, tmp_path / "chunk_in.json")
     cleanup_worker(dict(phase="terminal", input=str(source), output="unused", tag="legacy"))
     assert not source.with_suffix(".started").exists()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_priority_tune_does_not_break_recovery(case, cancel):
+    c = case
+    state = _interrupt(c)
+    c.http.tune_job(state["job_id"], {"priority": -5})
+    if cancel:
+        cancel_recovered(c.executor, c.recovery)
+        assert c.recovery.load()["status"] == "cancelled" and not c.log.exists()
+    else:
+        _finish(c, _claim(c))
+        assert c.run()["items"][0]["text"] == "ok"
+    assert c.client.submit_job_result.call_count == 1
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_release_before_launch_permits_one_execution(case, legacy):
+    c = case
+    state = _interrupt(c)
+    first = _claim(c)
+    c.http.release_job(first.job_id, "node", first.fencing_token, reason="external_flock_busy")
+    job = _claim(c)
+    assert job.fencing_token == 3
+    if legacy:
+        _finish(c, job)
+    else:
+        env = {**os.environ, **_ActiveJob(job, job.fencing_token).child_env(job.node_id),
+               "PYTHONPATH": str(Path(__file__).parent)}
+        subprocess.run(job.cmd, env=env, check=True, timeout=25)
+        assert json.loads(Path(state["output"]).read_bytes())["_worker"]["lease_token"] == job.fencing_token
+        c.http.complete_job(job.job_id, job.node_id, job.fencing_token, state="succeeded")
+    assert c.run()["items"][0]["text"] == "ok"
+    assert c.run()["items"][0]["text"] == "ok"
+    assert c.log.read_text() == "load\n"

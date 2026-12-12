@@ -345,6 +345,18 @@ class FastWorkerBatchExecutor:
         self._is_remote_override = is_remote_override
         self.before_local_submit_hook = before_local_submit_hook
 
+    def destination(self) -> tuple[str, bool]:
+        """Identify the requested coordinator without contacting it or starting a daemon."""
+        if self.mode == "local":
+            return "", False
+        if self._client_override is not None:
+            url = str(self._client_override.base_url).rstrip("/")
+            if self._is_remote_override is not None:
+                return url, bool(self._is_remote_override)
+        else:
+            url = (self.coordinator_url or os.environ.get("FAST_WORKER_URL") or "").strip().rstrip("/")
+        return url, bool(url and not _is_loopback_url(url))
+
     def resolve_client(self) -> tuple[Any | None, bool]:
         """Return `(client, is_remote)` or `(None, False)` when local execution should be used."""
         if self.mode == "local":

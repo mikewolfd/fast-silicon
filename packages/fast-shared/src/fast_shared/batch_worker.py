@@ -62,22 +62,23 @@ def child_identity(payload: dict, input_path: Path | None = None) -> dict | None
         return None
     # A manual requeue can bypass a job's non-preemptible policy.
     token = os.environ.get("FAST_WORKER_FENCING_TOKEN")
-    if token is not None and token != "1":
+    if token not in (None, "1") and os.environ.get("FAST_WORKER_FIRST_ATTEMPT") != "1":
         raise RuntimeError("refusing to execute a reclaimed batch job")
     if time.time() >= identity["deadline"]:
         raise TimeoutError("batch expired before model load")
     if _digest(payload) != identity["payload_sha256"]:
         raise ValueError("batch worker input changed")
-    if token is None:
-        # Older local agents reuse the same private work directory. An exclusive
-        # marker forbids a second load even across process death. Bundle scratch
-        # directories change on each claim, so they require an updated agent.
-        if input_path is None or input_path.name != f"fw_chunk_in_{identity['tag']}.json":
-            raise RuntimeError("portable durable work requires a worker with lease tokens")
+    # Local inputs survive all claims, even across process death. Bundle
+    # scratch changes on each claim and requires a fence from the agent.
+    if input_path is not None and input_path.name == f"fw_chunk_in_{identity['tag']}.json":
         try:
             input_path.with_suffix(".started").touch(mode=0o600, exist_ok=False)
         except FileExistsError as exc:
             raise RuntimeError("refusing to execute a reclaimed batch job") from exc
+    elif token is None:
+        raise RuntimeError("portable durable work requires a worker with lease tokens")
+    if token is not None:
+        identity["lease_token"] = int(token)
     return {**identity, "job_id": os.environ["FAST_WORKER_JOB_ID"],
             "node_id": os.environ["FAST_WORKER_NODE_ID"]}
 
@@ -103,6 +104,15 @@ def _write(path: Path, data: bytes) -> None:
 
 def _identity(state: dict) -> dict:
     return {k: state[k] for k in ("tag", "deadline", "payload_sha256")}
+
+
+def _execution_digest(spec: Any) -> str:
+    # These queue-order fields may change after submission. Keep placement,
+    # command, environment, inputs, resource limits and retry policy pinned.
+    fields = spec.to_dict()
+    for key in ("priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps"):
+        fields.pop(key, None)
+    return _digest(fields)
 
 
 def _prepare(
@@ -144,7 +154,7 @@ def _prepare(
         raise RecoveryPending("gateway shutting down")
     if cancel.is_set() or time.time() >= recovery.deadline:
         raise RuntimeError("batch cancelled or expired before submission")
-    recovery.checkpoint(state, phase="submitting", spec_sha256=_digest(spec.to_dict()),
+    recovery.checkpoint(state, phase="submitting", spec_sha256=_execution_digest(spec),
                         timeout_at=time.time() + executor.job_timeout_sec, bundle_id=bundle_id)
     return spec
 
@@ -153,7 +163,7 @@ def _verify(state: dict, job: Any) -> None:
     if (not job.job_id or state["job_id"] not in (None, job.job_id)
             or job.fencing_token < state["lease_token"]
             or (job.fencing_token == state["lease_token"] and job.node_id != state["node_id"])
-            or _digest(job.spec.to_dict()) != state["spec_sha256"]):
+            or _execution_digest(job.spec) != state["spec_sha256"]):
         raise RecoveryPending("worker job identity mismatch")
 
 
@@ -234,7 +244,7 @@ def _poll(
         raise RecoveryPending("gateway shutting down")
 
     digest = result = error = None
-    if not reason and job.state == "succeeded" and job.fencing_token == 1 and job.node_id:
+    if not reason and job.state == "succeeded" and job.fencing_token > 0 and job.node_id:
         path = Path(state["output"])
         try:
             if state["remote"]:
@@ -257,7 +267,15 @@ def _poll(
 def _decode(state: dict, data: bytes) -> dict:
     result = json.loads(data)
     expected = {**_identity(state), "job_id": state["job_id"], "node_id": state["node_id"]}
-    if not isinstance(result, dict) or result.pop("_worker", None) != expected:
+    proof = result.pop("_worker", None) if isinstance(result, dict) else None
+    if isinstance(proof, dict) and "lease_token" in proof:
+        expected["lease_token"] = state["lease_token"]
+    elif state["lease_token"] != 1:
+        # Older local agents have no fence in the child. Only one execution
+        # can have created the private marker for this input.
+        if state["remote"] or not Path(state["input"]).with_suffix(".started").is_file():
+            raise ValueError("worker output lacks launch proof")
+    if proof != expected:
         raise ValueError("worker output identity mismatch")
     return result
 
@@ -267,9 +285,7 @@ def _result(state: dict) -> dict:
         raise RuntimeError(f"worker submission refused: {state['refusal']}")
     if state.get("cancel_reason") or state["status"] != "succeeded":
         raise RuntimeError(f"worker batch ended with {state.get('cancel_reason') or state['status']}")
-    # The legacy child receives job/node IDs only. The first fencing token
-    # proves there was no previous claim, even one released before launch.
-    if state["lease_token"] != 1 or not state["node_id"]:
+    if state["lease_token"] <= 0 or not state["node_id"]:
         raise RuntimeError("cannot bind worker output to a unique lease")
     if state.get("artifact_error"):
         raise RuntimeError(state["artifact_error"])

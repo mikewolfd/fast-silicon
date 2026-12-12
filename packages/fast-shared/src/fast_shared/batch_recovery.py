@@ -33,6 +33,9 @@ def execution_identity(manager, items, *, embeddings=False):
                         callable(getattr(engine, "generate_batch", None))]
     spec = [list(models.items()), manager.chat_batch_chunk_size, manager.embed_batch_texts,
             getattr(manager.fast_worker_executor, "mode", "local")]
+    from .worker_bridge import FastWorkerBatchExecutor
+    if isinstance(manager.fast_worker_executor, FastWorkerBatchExecutor):
+        spec.append(manager.fast_worker_executor.destination())
     raw = json.dumps(spec, sort_keys=True, default=str).encode()
     return {"schema": 1, "config_sha256": hashlib.sha256(raw).hexdigest()}
 

@@ -1051,6 +1051,9 @@ class _ActiveJob:
             "FAST_WORKER_JOB_ID": self.job.job_id,
             "FAST_WORKER_NODE_ID": node_id,
             "FAST_WORKER_FENCING_TOKEN": str(self.fencing_token),
+            # A release before launch restores attempts and advances the fence.
+            # A requeue after launch also retains the preemption record.
+            "FAST_WORKER_FIRST_ATTEMPT": "1" if self.job.attempts == 1 and not self.job.preempted_by else "0",
         }
 
 

@@ -282,3 +282,30 @@ def test_cancel_during_recovery_before_dispatch(tmp_path, monkeypatch):
         assert json.loads(mgr.file_store.read_bytes(info["output_file_id"]))["custom_id"] == "0"
     executor.run_chunk.assert_not_called()
     assert not engine.batch_calls
+
+
+@pytest.mark.parametrize("change", ["environment", "explicit", "override"])
+def test_restart_rejects_changed_worker_destination_before_upload(tmp_path, monkeypatch, change):
+    from fast_shared.worker_bridge import FastWorkerBatchExecutor
+
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    engine = _RecordingChatEngine(model_name="gemma4")
+    target = BatchChunkTarget("unused:factory", {})
+    client = Mock(base_url="http://localhost:7842")
+    executor = FastWorkerBatchExecutor(client_override=client if change == "override" else None)
+    settings = dict(fast_worker_executor=executor, model_batch_targets={"gemma4": target})
+    with closing(manager(tmp_path, engine, **settings)) as mgr:
+        mgr._ensure_worker_started_locked = lambda: None
+        bid = upload(mgr, [CHAT]).batch_id
+    if change == "environment":
+        monkeypatch.setenv("FAST_WORKER_URL", "https://example.invalid")
+    elif change == "explicit":
+        executor.coordinator_url = "https://example.invalid"
+    else:
+        executor._is_remote_override = True
+    executor.resolve_client = Mock(return_value=(client, True))
+    with closing(manager(tmp_path, engine, **settings)) as mgr:
+        assert terminal(mgr, bid)["status"] == "failed"
+    executor.resolve_client.assert_not_called()
+    client.upload_bundle.assert_not_called()
+    assert not engine.batch_calls
