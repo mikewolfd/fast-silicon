@@ -3068,14 +3068,17 @@ def test_p2_7_hardening_guards(
 
     class _SlowLockExecutor:
         def launch(self, spec: ExecutionSpec) -> MockHandle:
-            fd = os.open(str(lock_file), os.O_RDWR)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            from fast_worker.legacy_lock import LegacyFlockGuard
+
+            # Use bounded-retry LegacyFlockGuard (matching real JobExecutor) so a concurrent
+            # burden-thread is_lock_busy() probe cannot trigger a spurious one-shot BlockingIOError.
+            guard = LegacyFlockGuard(lock_file)
+            guard.acquire_nonblocking(retry_sec=2.0, poll_sec=0.005)
             try:
                 in_launch.set()
                 proceed_launch.wait(timeout=5.0)
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
+                guard.release()
             ev = threading.Event()
             ev.set()
             return MockHandle(spec, pgid=55555, finish_event=ev)
