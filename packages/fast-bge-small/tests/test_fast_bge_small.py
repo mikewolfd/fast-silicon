@@ -291,17 +291,15 @@ def test_ane_error_propagation_and_mlcomputeplan(engine: FastBgeSmall) -> None:
     assert len(engine.ane.bge_ane_last_error().decode("utf-8")) > 0
 
 
-def test_tn128_mpp_and_contiguous_single_layers_and_msl_smoke(engine: FastBgeSmall) -> None:
-    """Findings #3, #10, #11: tn=128 fused MPP tiles, pre-transposed contiguous weights, and Metal smoke."""
+def test_mpp_and_contiguous_single_layers_and_msl_smoke(engine: FastBgeSmall) -> None:
+    """Exercise packed MPP kernels and pre-transposed contiguous weights."""
     import mlx.core as mx
     from fast_bge_small import gpu as bge_gpu
 
     import ast
 
-    # Verify tn=128 tile configuration and zero per-call `.T` views inside forward_packed
+    # Verify zero per-call `.T` views inside forward_packed
     src = Path(bge_gpu.__file__).read_text(encoding="utf-8")
-    assert 'tm=128, tn=128, sgs=8' in src
-    assert 'tm=64, tn=128, sgs=4' in src
     tree = ast.parse(src, filename=str(bge_gpu.__file__))
     fp_fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "forward_packed")
     fp_src = ast.get_source_segment(src, fp_fn) or ""
@@ -476,6 +474,26 @@ def test_vectorized_cpu_query_dylib_parity(engine: FastBgeSmall) -> None:
     assert float(np.dot(out, ref_gpu)) >= 0.9999
 
 
+@pytest.mark.parametrize(
+    ("device", "expected"), [("Apple M4 Pro", 64), ("Apple M5", 128), ("Apple M4 Max", 128), ("", 128)]
+)
+def test_mpp_tile_width_by_chip(device, expected, monkeypatch):
+    from fast_bge_small import gpu as bge_gpu
+
+    def capture(name, *, epilogue, tm, tn, sgs):
+        return name, epilogue, tm, tn, sgs
+
+    monkeypatch.setattr(bge_gpu, "make_mpp_matmul_kernel", capture)
+    caps = {"metal4": True, "macos_version": (26, 0), "device_name": device}
+    width = bge_gpu._mpp_tile_cols(caps)
+    assert width == expected
+    assert bge_gpu._build_mpp_kernels(caps, width) == (
+        ("bge_mpp_bias", "bias", 128, expected, 8),
+        ("bge_mpp_bias_res", "bias_res", 64, expected, 4),
+        ("bge_mpp_bias_gelu", "bias_gelu", 64, expected, 4),
+    )
+
+
 def test_mpp_capability_gating_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """M-P1.2: Metal 4 MPP must check probe_metal_capabilities() before instantiating kernels."""
     from fast_bge_small import gpu as bge_gpu
@@ -494,7 +512,7 @@ def test_mpp_capability_gating_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
         raise RuntimeError("make_mpp_matmul_kernel must not run when metal4=False")
 
     monkeypatch.setattr(bge_gpu, "make_mpp_matmul_kernel", _boom)
-    kernels = bge_gpu._build_mpp_kernels({"metal4": False, "macos_version": (15, 4)})
+    kernels = bge_gpu._build_mpp_kernels({"metal4": False, "macos_version": (15, 4)}, 128)
     assert called is False
     assert kernels == (None, None, None)
 

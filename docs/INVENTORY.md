@@ -155,7 +155,7 @@ Pure-Python stdlib (zero MLX/NumPy/third-party deps, `< 10 ms` import) multi-mac
 - **Metal (`src/fast_bge_small/gpu.py`)**:
   - `bge_embed_packed_ln_f16`: Fused token+position+token-type embedding gather + LayerNorm for packed varlen batches.
   - `bge_fast_ln_384_f16`, `bge_final_ln_l2_f32`: Specialized 384-dim FP16 LayerNorm and fused final LayerNorm + FP32 L2 normalization.
-  - `bge_mpp_bias_128x128_8`, `bge_mpp_bias_res_64x128_4`, `bge_mpp_bias_gelu_64x128_4`: Metal 4 `MPP::matmul2d` fused bias / bias+residual / bias+GELU linear kernels (`should_use_fused_mpp`, `-10.64%` E2E on Base M5 Apple10, bit-identical on Apple9).
+  - `bge_mpp_bias`, `bge_mpp_bias_res`, and `bge_mpp_bias_gelu` fuse bias, residual addition, and GELU into Metal 4 matrix operations. The M4 Pro uses 64 output columns per tile. Other supported chips use 128, the width that reduced end-to-end time by 10.64% on the base M5. [BGE benchmarks](../packages/fast-bge-small/README.md)
   - `bge_varlen_fa32_d32_opt`: Packed variable-length FlashAttention (`d=32`) for Apple9/Apple10.
   - **`bge_varlen_fa32_mpp_32x64`**: **Apple10 (M5+ NAX)** Metal 4 `MPP::matmul2d` `32x64` (4 simdgroup) varlen FlashAttention (`should_use_fused_mpp` AND `apple10`).
   - `bge_cls_attn_d32_f16`: Last-layer CLS-token-only attention kernel.
