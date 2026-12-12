@@ -45,6 +45,7 @@ import numpy as np
 
 from .embeddings import accepts_kwarg, truncate_and_normalize
 from .retrieval_index import (
+    VALID_COMPRESSED_CODECS as _VPACK_V3_CODECS,
     VALID_INDEX_MODES,
     VALID_WINDOW_AGGS,
     CompactRetrievalIndex,
@@ -61,7 +62,6 @@ _VPACK_MAGIC = b"RFVP0001"
 _VPACK_SCHEMA_VERSION = "2"
 _VPACK_V3_SCHEMA_VERSION = "3"
 _VPACK_V2_MODES: frozenset[str] = frozenset({"binary_i8", "ivf_i8", "flat_f16"})
-_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 _MISSING_VIDX = 0xFFFFFFFF
 
 
@@ -421,6 +421,9 @@ class CompactRetrievalSemanticIndex:
          ``vector_for_rid(rid)`` reconstruction of each concept's primary window vector.
     """
 
+    _identity_rids: bool = False
+    _direct_rids: bool = False
+
     def __init__(
         self,
         vectors: np.ndarray | CompactRetrievalIndex,
@@ -577,7 +580,7 @@ class CompactRetrievalSemanticIndex:
         codecs (`schemaVersion == "3"`) directly without copying vectors or building Python
         ``rid`` dictionaries at open time:
           * v2 ``binary_i8`` / ``ivf_i8`` / ``flat_f16`` -> ``CompactRetrievalIndex.from_prequantized``
-          * v3 ``gw1b_fwht`` / ``pq4d_c16`` / ``e8_2b`` / ``l5_r4`` -> ``CompressedVPackIndex`` (zero-copy mmap
+          * v3 ``gw1b_fwht`` / ``pq4d_c16`` / ``e8_2b`` / ``l5_r4`` / dense-only ``e8q_c4`` -> ``CompressedVPackIndex`` (zero-copy mmap
             with optional inline or sidecar FP16 rerank store; Dense + ragged ``MaxSim``)
         """
         eff_rerank_top_r = (
@@ -694,8 +697,17 @@ class CompactRetrievalSemanticIndex:
                 obj._agg = "maxsim"
                 obj._hybrid_alpha = 0.7
                 obj._rerank_top_r = max(1, default_r)
+                obj._identity_rids = v3_handle.header.get("ridLayout") == "identity"
                 obj._rid_offsets = v3_handle.rid_offsets_u32
                 obj._rids = v3_handle.rids_u32
+                # Validated offsets span [0, N]. N strictly increasing steps
+                # then guarantee exactly one slot per document. Monotone
+                # resource IDs prove uniqueness without a set or a sort.
+                obj._direct_rids = obj._identity_rids or (
+                    len(obj._rids) == cidx.num_docs
+                    and bool(np.all(obj._rid_offsets[1:] > obj._rid_offsets[:-1]))
+                    and bool(np.all(obj._rids[1:] > obj._rids[:-1]))
+                )
                 obj._rid_to_primary_window = None
                 obj._rid_to_vidx_u32 = v3_handle.rid_to_vidx_u32
                 obj._empty_doc_count = 0
@@ -1096,6 +1108,39 @@ class CompactRetrievalSemanticIndex:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    @property
+    def recommended_min_cosine(self) -> float | None:
+        """No calibrated floor is stored in these packs. Use the caller's policy."""
+        return None
+
+    def _resource_filter(self, allowed_rids: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Map permitted resources to searchable documents and individual RID slots."""
+        if allowed_rids is None:
+            return None, None
+        if isinstance(allowed_rids, (bytes, bytearray, memoryview)):
+            mask = np.frombuffer(allowed_rids, dtype=np.uint8)
+            if np.any(mask > 1):
+                raise ValueError("allowed_rids byte mask must contain only zeros and ones")
+            if self._identity_rids:
+                return np.flatnonzero(mask[:self.num_docs]), None
+            in_range = (self._rids >= 0) & (self._rids < mask.size)
+            slots = np.zeros(self._rids.size, dtype=bool)
+            slots[in_range] = mask[self._rids[in_range]]
+        else:
+            values = list(allowed_rids)
+            if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in values):
+                raise TypeError("allowed_rids must contain integer resource IDs")
+            ids = np.asarray(values, dtype=np.int64)
+            if self._identity_rids:
+                return np.unique(ids[(ids >= 0) & (ids < self.num_docs)]), None
+            slots = np.isin(self._rids, ids)
+        # One indexed vector may serve several resources. Filter again when
+        # expanding hits so a permitted alias never admits its siblings.
+        if self._direct_rids or (slots.size == self.num_docs and np.all(np.diff(self._rid_offsets) == 1)):
+            return np.flatnonzero(slots), None
+        docs = np.searchsorted(self._rid_offsets[1:], np.flatnonzero(slots), side="right")
+        return np.unique(docs), slots
+
     def _expand_doc_hits_to_rids(
         self,
         top_doc_ids: np.ndarray,
@@ -1103,18 +1148,32 @@ class CompactRetrievalSemanticIndex:
         *,
         top_k: int,
         min_score: float,
+        allowed_slots: np.ndarray | None = None,
     ) -> list[tuple[int, float]]:
         threshold = float(min_score)
         out: list[tuple[int, float]] = []
+        ranked = zip(top_doc_ids.tolist(), top_scores.tolist())
+        if self._direct_rids:
+            # Dense search returns distinct documents. With one unique ID
+            # each, we can skip span slicing and deduplication.
+            for doc_idx, score in ranked:
+                if doc_idx < 0 or not math.isfinite(score) or score < threshold:
+                    continue
+                rid = doc_idx if self._identity_rids else int(self._rids[doc_idx])
+                out.append((rid, score))
+                if len(out) >= top_k:
+                    break
+            return out
         seen: set[int] = set()
-        for doc_idx_raw, score_raw in zip(top_doc_ids.tolist(), top_scores.tolist()):
-            doc_idx = int(doc_idx_raw)
-            score = float(score_raw)
+        for doc_idx, score in ranked:
             if doc_idx < 0 or not math.isfinite(score) or score < threshold:
                 continue
             r0 = int(self._rid_offsets[doc_idx])
             r1 = int(self._rid_offsets[doc_idx + 1])
-            for rid_val in self._rids[r0:r1]:
+            resource_ids = self._rids[r0:r1]
+            if allowed_slots is not None:
+                resource_ids = resource_ids[allowed_slots[r0:r1]]
+            for rid_val in resource_ids:
                 rid_int = int(rid_val)
                 if rid_int not in seen:
                     seen.add(rid_int)
@@ -1123,6 +1182,37 @@ class CompactRetrievalSemanticIndex:
                         return out
         return out
 
+    def _first_page_size(self, top_k: int, available: int, depth: int, filtered: bool) -> int:
+        """Use more of an already ranked shortlist before rescanning for distinct IDs."""
+        k = min(available, int(top_k) + self._empty_doc_count)
+        cidx = self._compressed_index
+        if not k or self._direct_rids or cidx is None or cidx.is_multi_vector:
+            return k
+        # Packed refinement sorts the whole candidate set. Native unfiltered
+        # CPU FP16 also breaks ties by doc ID. Preserve the old page boundaries
+        # on other paths (e.g. filtered FP16 can partition ties at k).
+        if cidx.packed_refinement is None and (
+            filtered or self._use_metal is not False or cidx.rerank_fp16 is None
+        ):
+            return k
+        # Keep the doubling sequence, including the first depth beyond R.
+        # Bound extra result materialization even for exhaustive refinement.
+        while 2 * k <= min(depth, available, 128):
+            k *= 2
+        return k
+
+    def _needs_more_docs(
+        self, hits: list[tuple[int, float]], top_k: int, ids: np.ndarray,
+        scores: np.ndarray, k: int, available: int, cutoff: float,
+    ) -> bool:
+        # Only widen a full, still-eligible document page. Exhausted filters,
+        # padding and scores below the floor cannot contribute more resources.
+        return (
+            not self._direct_rids and len(hits) < top_k and 0 < k < available
+            and len(ids) == k and ids[-1] >= 0 and math.isfinite(scores[-1])
+            and float(scores[-1]) >= float(cutoff)
+        )
+
     def search_rids(
         self,
         query_vector: Sequence[float],
@@ -1130,58 +1220,152 @@ class CompactRetrievalSemanticIndex:
         top_k: int = 40,
         min_cosine: float = 0.55,
         nprobe: int = 24,
+        allowed_rids: Any = None,
+        rerank_top_r: int | None = None,
     ) -> list[tuple[int, float]]:
-        """Return up to ``top_k`` ``(rid, cosine_score)`` pairs sorted descending by cosine similarity."""
+        """Return up to ``top_k`` resource IDs and scores, highest similarity first.
+
+        ``allowed_rids`` accepts integer IDs or a 0/1 byte mask indexed by RID.
+        If aliases or unmapped rows leave holes, search expands the document
+        count until the score cutoff or exhaustion. ``rerank_top_r`` sets the
+        initial refinement depth, which always covers the requested documents.
+        """
         if self._closed:
             raise ValueError("CompactRetrievalSemanticIndex is closed")
         q = np.asarray(query_vector, dtype=np.float32)
 
-        if self._compressed_index is not None:
-            cidx = self._compressed_index
+        cidx = self._compressed_index
+        if cidx is not None:
             if q.ndim != 1 or q.shape[0] != cidx.dim:
                 raise ValueError(f"query_vector must be 1D of length {cidx.dim}, got shape {q.shape}")
-            if top_k <= 0 or cidx.num_docs == 0:
-                return []
-            norm = float(np.linalg.norm(q))
-            if not math.isfinite(norm) or norm <= 1e-12:
-                return []
-            eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
-            eff_r = max(self._rerank_top_r, eff_k)
-            if cidx.is_multi_vector:
-                top_doc_ids, top_scores = cidx.search_maxsim(
-                    q[None, :], k=eff_k, rerank_top_r=eff_r, use_metal=self._use_metal
-                )
-            else:
-                top_doc_ids, top_scores = cidx.search_dense(
-                    q, k=eff_k, rerank_top_r=eff_r, use_metal=self._use_metal
-                )
-            return self._expand_doc_hits_to_rids(
-                top_doc_ids, top_scores, top_k=top_k, min_score=min_cosine
-            )
-
-        if q.ndim != 1 or q.shape[0] not in (self._index.dim, self._index.raw_dim):
+        elif q.ndim != 1 or q.shape[0] not in (self._index.dim, self._index.raw_dim):
             raise ValueError(
                 f"query_vector must be 1D of length {self._index.dim} "
                 f"(or raw_dim={self._index.raw_dim}), got shape {q.shape}"
             )
-        if top_k <= 0 or self._index.num_docs == 0:
+        return self._search_rids_one(
+            q, top_k, min_cosine, nprobe, rerank_top_r, *self._resource_filter(allowed_rids)
+        )
+
+    def _search_rids_one(
+        self,
+        q: np.ndarray,
+        top_k: int,
+        min_cosine: float,
+        nprobe: int,
+        rerank_top_r: int | None,
+        docs: np.ndarray | None,
+        slots: np.ndarray | None,
+    ) -> list[tuple[int, float]]:
+        cidx = self._compressed_index
+        if top_k <= 0 or self.num_docs == 0:
             return []
-        norm = float(np.linalg.norm(q[: self._index.dim]))
+        norm = float(np.linalg.norm(q if cidx is not None else q[: self._index.dim]))
         if not math.isfinite(norm) or norm <= 1e-12:
             return []
 
-        eff_k = min(self._index.num_docs, int(top_k) + self._empty_doc_count)
-        eff_rerank_r = max(self._rerank_top_r, max(1, int(nprobe)) * 16, eff_k * 4)
-        top_doc_ids, top_scores = self._index.search(
-            q,
-            k=eff_k,
-            rerank_top_r=eff_rerank_r,
-            agg=self._agg,
-            hybrid_alpha=self._hybrid_alpha,
-        )
-        return self._expand_doc_hits_to_rids(
-            top_doc_ids, top_scores, top_k=top_k, min_score=min_cosine
-        )
+        available = self.num_docs if docs is None else len(docs)
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
+        k = self._first_page_size(top_k, available, depth, docs is not None)
+        if not k:
+            return []
+        if cidx is None and rerank_top_r is None:
+            depth = max(depth, max(1, int(nprobe)) * 16, k * 4)
+        while True:
+            if cidx is not None:
+                search = cidx.search_maxsim if cidx.is_multi_vector else cidx.search_dense
+                ids, scores = search(
+                    q[None, :] if cidx.is_multi_vector else q,
+                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal, allow_ids=docs,
+                )
+            else:
+                ids, scores = self._index.search(
+                    q, k=k, rerank_top_r=max(depth, k), agg=self._agg,
+                    hybrid_alpha=self._hybrid_alpha, allow_ids=docs,
+                )
+            hits = self._expand_doc_hits_to_rids(
+                ids, scores, top_k=top_k, min_score=min_cosine, allowed_slots=slots
+            )
+            if not self._needs_more_docs(hits, top_k, ids, scores, k, available, min_cosine):
+                return hits
+            k = min(available, 2 * k)
+
+    def search_rids_batch(
+        self,
+        query_vectors: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        top_k: int = 40,
+        min_cosine: float = 0.55,
+        nprobe: int = 24,
+        allowed_rids: Any = None,
+        rerank_top_r: int | None = None,
+    ) -> list[list[tuple[int, float]]]:
+        """Search an existing group of queries and return one hit list per input row.
+
+        Keep this handle open across calls. Refined dense PQ4D searches can
+        share a scan across up to 16 queries, including CPU filters on the
+        native scan and exact packed refinement paths. Other requests use the
+        single-query path with one shared resource filter. A zero or
+        nonfinite query yields an empty list in its original position.
+        """
+        if self._closed:
+            raise ValueError("CompactRetrievalSemanticIndex is closed")
+        queries = np.asarray(query_vectors, dtype=np.float32)
+        if queries.shape == (0,):
+            return []
+        cidx = self._compressed_index
+        dims = (cidx.dim,) if cidx is not None else (self._index.dim, self._index.raw_dim)
+        if queries.ndim != 2 or queries.shape[1] not in dims:
+            raise ValueError(f"query_vectors must be 2D with width in {dims}, got shape {queries.shape}")
+        docs, slots = self._resource_filter(allowed_rids)
+        available = self.num_docs if docs is None else len(docs)
+        if top_k <= 0 or not available:
+            return [[] for _ in queries]
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
+        # Sparse NumPy screening and direct FP16 matrix products can round
+        # differently in a batch. Never change membership at the cutoff.
+        if (
+            len(queries) <= 1
+            or cidx is None
+            or cidx.is_multi_vector
+            or cidx.codec != "pq4d_c16"
+            or (cidx.rerank_fp16 is None and cidx.packed_refinement is None)
+            or (docs is not None and not (
+                self._use_metal is False and (
+                    (available > 4096 and available * 4 > cidx.num_docs)
+                    or (cidx.packed_refinement is not None and available <= max(top_k, depth))
+                )
+            ))
+        ):
+            return [
+                self._search_rids_one(q, top_k, min_cosine, nprobe, rerank_top_r, docs, slots)
+                for q in queries
+            ]
+
+        results: list[list[tuple[int, float]]] = [[] for _ in queries]
+        initial_k = self._first_page_size(top_k, available, depth, docs is not None)
+        for start in range(0, len(queries), 16):
+            block = queries[start : start + 16]
+            # Match the scalar norm test even at the near-zero cutoff.
+            pending = [i for i, q in enumerate(block) if 1e-12 < float(np.linalg.norm(q)) < math.inf]
+            k = initial_k
+            while pending:
+                ids, scores = cidx.search_dense(
+                    block if len(pending) == len(block) else block[pending],
+                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal, allow_ids=docs,
+                )
+                retry = []
+                for row, doc_ids, doc_scores in zip(pending, ids, scores, strict=True):
+                    hits = self._expand_doc_hits_to_rids(
+                        doc_ids, doc_scores, top_k=top_k, min_score=min_cosine, allowed_slots=slots
+                    )
+                    if self._needs_more_docs(hits, top_k, doc_ids, doc_scores, k, available, min_cosine):
+                        retry.append(row)
+                    else:
+                        results[start + row] = hits
+                pending = retry
+                k = min(available, 2 * k)
+        return results
 
     def search_maxsim_rids(
         self,
@@ -1237,12 +1421,9 @@ class CompactRetrievalSemanticIndex:
         if q_arr.shape[0] == 0 and q_neg is None:
             return []
         eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
-        eff_r = (
-            max(eff_k, int(rerank_top_r))
-            if rerank_top_r is not None
-            else max(self._rerank_top_r, eff_k)
-        )
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
         eff_metal = self._use_metal if use_metal is None else use_metal
+        extra: dict[str, Any] = {}
         if has_extra:
             q_neg_in: np.ndarray | None = None
             if q_neg is not None:
@@ -1254,28 +1435,25 @@ class CompactRetrievalSemanticIndex:
                     raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
                 q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
                 q_neg_in = q_neg_arr[None, :] if q_neg_arr.ndim == 1 else q_neg_arr
-            top_doc_ids, top_scores = cidx.search_maxsim(
-                q_arr,
-                k=eff_k,
-                rerank_top_r=eff_r,
-                use_metal=eff_metal,
+            extra = dict(
                 query_bits=query_bits,
                 prune_mode=eff_prune_mode,
                 siftmax_t_sigma=siftmax_t_sigma,
                 q_neg=q_neg_in,
                 neg_weight=neg_weight,
-                neg_agg=neg_agg,  # type: ignore[arg-type]
+                neg_agg=neg_agg,
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
                 allow_bitset=allow_bitset,
             )
-        else:
-            top_doc_ids, top_scores = cidx.search_maxsim(
-                q_arr, k=eff_k, rerank_top_r=eff_r, use_metal=eff_metal
+        while True:
+            ids, scores = cidx.search_maxsim(
+                q_arr, k=eff_k, rerank_top_r=max(eff_k, depth), use_metal=eff_metal, **extra
             )
-        return self._expand_doc_hits_to_rids(
-            top_doc_ids, top_scores, top_k=top_k, min_score=min_score
-        )
+            hits = self._expand_doc_hits_to_rids(ids, scores, top_k=top_k, min_score=min_score)
+            if not self._needs_more_docs(hits, top_k, ids, scores, eff_k, cidx.num_docs, min_score):
+                return hits
+            eff_k = min(cidx.num_docs, 2 * eff_k)
 
     def search_dc_maxsim_rids(
         self,
@@ -2936,8 +3114,11 @@ def write_vpack(
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
+    rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
+    rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
+    e8_fused_encode: bool = False,
     use_metal: bool | None = None,
 ) -> str:
     """Write a `.vpack` binary sidecar (`schemaVersion="2"` for v2 modes, `"3"` for v3 codecs).
@@ -2955,13 +3136,16 @@ def write_vpack(
             doc_offsets=doc_offsets,
             fwht_seed=fwht_seed,
             include_rerank_fp16=include_rerank_fp16,
+            rerank_precision=rerank_precision,
             rerank_sidecar=rerank_sidecar,
+            rid_layout=rid_layout,
             pq_iters=pq_iters,
             pack_sha256=pack_sha256,
             source_manifest_digest=source_manifest_digest,
             model_id=model_id,
             pack_id=pack_id,
             use_metal=use_metal,
+            e8_fused_encode=e8_fused_encode,
         )
 
     if mode not in _VPACK_V2_MODES:
@@ -2969,6 +3153,12 @@ def write_vpack(
             f"Unsupported vpack mode {mode!r}; expected one of "
             f"{sorted(_VPACK_V2_MODES | _VPACK_V3_CODECS)}"
         )
+    if rid_layout != "explicit":
+        raise ValueError("The identity RID layout requires a v3 codec")
+    if rerank_precision is not None:
+        raise ValueError("rerank_precision requires a v3 codec")
+    if e8_fused_encode:
+        raise ValueError("e8_fused_encode requires mode=e8_2b")
     if doc_offsets is not None:
         raise ValueError("vpack v2 modes do not support ragged doc_offsets; use a v3 codec")
 

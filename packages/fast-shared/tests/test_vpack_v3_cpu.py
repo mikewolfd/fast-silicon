@@ -535,7 +535,7 @@ def test_vpack_v3_empty_and_corrupt_rejection_no_fd_leak(tmp_path: Path, codec: 
 
 
 def test_fast_shared_lazy_exports_and_retrieval_index_helpers() -> None:
-    assert VALID_COMPRESSED_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+    assert VALID_COMPRESSED_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4"})
     # Lazy exports on fast_shared
     assert fast_shared.CompressedVPackIndex is CompressedVPackIndex
     assert fast_shared.write_vpack_v3 is write_vpack_v3
@@ -719,7 +719,7 @@ def test_vpack_v3_l5_r4_pack_unpack_bytes_and_lattice_cert() -> None:
         unpack_l5_r4_codes_np,
     )
 
-    assert VALID_VPACK_V3_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+    assert "l5_r4" in VALID_VPACK_V3_CODECS
 
     expected_total_bytes = {128: 48, 384: 136, 512: 180, 768: 268, 1024: 356}
     for dim, exp_bytes in expected_total_bytes.items():
@@ -1371,6 +1371,8 @@ def test_vpack_v3_vector_space_roundtrip_and_fail_closed_mismatch(
     with CompactRetrievalSemanticIndex.from_vpack(tagged_vp, trusted_sidecar_digest=digest) as sidx:
         with pytest.raises(ValueError, match="Vector space mismatch"):
             sidx.search_rids(docs[0], top_k=3)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            sidx.search_rids_batch(docs[:2], top_k=3)
 
     # Multi-vector MaxSim tagged index also enforces query_vector_space
     if codec == "e8_2b":
@@ -1679,3 +1681,126 @@ def test_vpack_v3_unbiased_rabitq_pq4d_and_e8_compat_calibration_and_parity(tmp_
 
 
 
+
+
+def test_cpu_bit_packing_wire_order_on_strided_input() -> None:
+    from fast_shared.vpack_compressed import pack_sign_bits_u32, quantize_query_4bit_planes_cpu
+
+    # Populate a strided view. Each pair of 16 coordinates runs through the full 4-bit grid.
+    x = np.empty((2, 256), dtype=np.float32)[:, ::2]
+    x[:] = np.tile(np.arange(-15, 16, 2, dtype=np.float32), 8)
+    planes, delta = quantize_query_4bit_planes_cpu(x)
+    expected = np.array([0xAAAAAAAA, 0xCCCCCCCC, 0xF0F0F0F0, 0xFF00FF00], dtype=np.uint32)
+    np.testing.assert_array_equal(planes, np.broadcast_to(expected[None, :, None], (2, 4, 4)))
+    np.testing.assert_array_equal(delta, [1, 1])
+    x[:, :4] = [0.0, -0.0, np.nan, -np.inf]
+    words = pack_sign_bits_u32(x)
+    np.testing.assert_array_equal(words[:, 0], np.array([0xFF00FF03] * 2, dtype=np.uint32))
+    np.testing.assert_array_equal(words[:, 1:], np.full((2, 3), 0xFF00FF00, dtype=np.uint32))
+
+
+@pytest.mark.parametrize("codec, query_bits", [("gw1b_fwht", 1), ("gw1b_fwht", 4), ("pq4d_c16", 4)])
+def test_cpu_scoring_packs_signs_only_for_one_bit_queries(monkeypatch, codec, query_bits) -> None:
+    from fast_shared import vpack_compressed as vp
+
+    rng = np.random.default_rng(752)
+    docs = rng.normal(size=(64, 128)).astype(np.float32)
+    queries = rng.normal(size=(4, 128)).astype(np.float32)
+    index = vp.CompressedVPackIndex.build(
+        docs, codec=codec, doc_offsets=np.arange(0, 65, 4), include_rerank_fp16=False, use_metal=False
+    )
+    original = vp.pack_sign_bits_u32
+    calls = []
+
+    def pack(values):
+        calls.append(values.shape)
+        return original(values)
+
+    monkeypatch.setattr(vp, "pack_sign_bits_u32", pack)
+    kwargs = dict(query_bits=query_bits, use_metal=False)
+    for search in (
+        lambda: index.score_dense(queries, **kwargs),
+        lambda: index.search_dense(queries, k=4, allow_ids=np.arange(8), max_threads=1, **kwargs),
+        lambda: index.score_maxsim(queries, **kwargs),
+        lambda: index.search_maxsim(queries, k=4, allow_ids=np.arange(8), **kwargs),
+    ):
+        calls.clear()
+        search()
+        assert bool(calls) == (codec == "gw1b_fwht" and query_bits == 1)
+
+
+@pytest.mark.parametrize("offsets", [None, [0, 2, 2, 5, 8], [0, 2, 3, 5, 8], [0], [0, 0, 0]])
+def test_identity_rids_public_roundtrip(tmp_path, offsets):
+    rows = 8 if offsets is None else offsets[-1]
+    docs = np.random.default_rng(93).normal(size=(rows, 128)).astype(np.float32)
+    paths = {}
+    for layout in ("explicit", "identity"):
+        path = tmp_path / f"{layout}.vpack"
+        write_vpack(path, docs, mode="pq4d_c16", doc_offsets=offsets,
+                    rid_layout=layout, pq_iters=2, use_metal=False)
+        paths[layout] = path
+    with open_vpack_v3(paths["explicit"]) as old, open_vpack_v3(paths["identity"]) as new:
+        assert "ridLayout" not in old.header and new.header["ridLayout"] == "identity"
+        assert "rids_u32" not in new.header["sections"]
+        for name in ("rid_offsets_u32", "rids_u32", "rid_to_vidx_u32"):
+            value = getattr(new, name)
+            np.testing.assert_array_equal(value, getattr(old, name))
+            assert value.dtype == np.uint32 and not value.flags.writeable
+        if rows and offsets is None:
+            assert np.shares_memory(new.rids_u32, new.rid_to_vidx_u32)
+        elif rows and np.all(np.diff(offsets) > 0):
+            assert np.shares_memory(new.index.doc_offsets_i32, new.rid_to_vidx_u32)
+        del value
+    with (
+        CompactRetrievalSemanticIndex.from_vpack(paths["explicit"], use_metal=False) as old,
+        CompactRetrievalSemanticIndex.from_vpack(paths["identity"], use_metal=False) as new,
+    ):
+        for rid in range(-1, new.num_docs + 1):
+            np.testing.assert_array_equal(new.vector_for_rid(rid), old.vector_for_rid(rid))
+        if rows and offsets is None:
+            assert new.search_rids(docs[0], min_cosine=-1) == old.search_rids(docs[0], min_cosine=-1)
+        elif rows:
+            assert new.search_maxsim_rids(docs[:2], min_score=-1) == old.search_maxsim_rids(docs[:2], min_score=-1)
+
+
+def test_identity_rids_reject_inconsistent_file(tmp_path):
+    docs = np.ones((4, 128), np.float32)
+    path = tmp_path / "identity.vpack"
+    with pytest.raises(ValueError, match="default sequential"):
+        write_vpack(path, docs, [8, 5, 2, 3], mode="gw1b_fwht", rid_layout="identity")
+    with pytest.raises(ValueError, match="v3 codec"):
+        write_vpack(path, docs, mode="binary_i8", rid_layout="identity")
+    write_vpack_v3(path, docs, rid_layout="identity", use_metal=False)
+    raw = path.read_bytes()
+    for field, value in (("ridLayout", "unknown"), ("mappedResourceCount", 3), ("multiVector", True)):
+        path.write_bytes(_rewrite_v3_header(raw, lambda h: h.update({field: value})))
+        with pytest.raises(ValueError, match="RID"):
+            open_vpack_v3(path)
+    path.write_bytes(raw)
+    with open_vpack_v3(path) as h:
+        pos = h.header["sections"]["rid_offsets_u32"]["offset"] + 4
+    with path.open("r+b") as f:
+        f.seek(pos)
+        f.write(struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="ordinals"):
+        open_vpack_v3(path)
+
+
+@pytest.mark.parametrize("offsets", [[0, 1, 4], [0, 0, 4]])
+def test_identity_rids_reject_corrupt_reverse_mapping(tmp_path, offsets):
+    path = tmp_path / "ragged.vpack"
+    docs = np.ones((4, 128), np.float32)
+    write_vpack_v3(path, docs, doc_offsets=offsets, rid_layout="identity", use_metal=False)
+    with open_vpack_v3(path) as handle:
+        sections = handle.header["sections"]
+        if offsets[1]:
+            # Introduce an empty document after the writer shared the primary offsets.
+            pos = sections["doc_offsets_i32"]["offset"] + 4
+        else:
+            # Turn the missing primary vector of the first document into vector zero.
+            pos = sections["rid_to_vidx_u32"]["offset"]
+    with path.open("r+b") as file:
+        file.seek(pos)
+        file.write(struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="RID reverse map"):
+        open_vpack_v3(path)

@@ -772,7 +772,7 @@ def _pack_e8_codes_np(u: np.ndarray, coset: np.ndarray, *, bits: int) -> np.ndar
     raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
 
 
-_E8_W_METAL_HEADER = r"""
+_D8_HEADER_TEMPLATE = r"""
 #include <metal_stdlib>
 using namespace metal;
 
@@ -780,7 +780,7 @@ inline void nearest_d8_bounded_w(
     const thread float v[8],
     const thread float om[8],
     float shift,
-    float hi,
+    float hi, EXTRA_ARG
     thread uint u_out[8],
     thread float& d2_out
 ) {
@@ -811,14 +811,14 @@ inline void nearest_d8_bounded_w(
                 best_step = use_p ? 1.0f : -1.0f;
             }
         }
-        f[best_j] += best_step;
+        APPLY_PARITY_STEP
     }
     float d2 = 0.0f;
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         u_out[i] = uint(int(f[i]));
         float diff = v[i] - (f[i] + shift);
-        d2 = fma(om[i] * diff, diff, d2);
+        DISTANCE_TERM
     }
     d2_out = d2;
 }
@@ -830,6 +830,20 @@ inline float g8_sum_w(float v) {
     return v;
 }
 """
+
+def _d8_metal_header(*, vpack_exact_distance: bool | None = None) -> str:
+    """Build a weighted or VPack D8 lattice search with the same bounded parity correction."""
+    unroll = vpack_exact_distance is not None
+    # Avoid dynamic indexing of a local eight-element array in the VPack kernels.
+    fix_parity = ("#pragma unroll\n        for (uint i=0; i<8; ++i) if (i==best_j) f[i] += best_step;"
+                  if unroll else "f[best_j] += best_step;")
+    distance = ("d2 = metal::precise::fma(1.f, metal::precise::pow(diff, exponent), d2);"
+                if vpack_exact_distance else "d2 = fma(om[i] * diff, diff, d2);")
+    return (_D8_HEADER_TEMPLATE.replace(" EXTRA_ARG", " float exponent," if unroll else "")
+            .replace("APPLY_PARITY_STEP", fix_parity).replace("DISTANCE_TERM", distance))
+
+
+_E8_W_METAL_HEADER = _d8_metal_header()
 
 
 def _get_e8_weighted_metal_kernel(bits: int) -> Any:
@@ -905,9 +919,9 @@ def _get_e8_weighted_metal_kernel(bits: int) -> Any:
     if (g >= n_groups) return;
 
     uint g_col = g % groups_per_row;
-    const device T* wp = w + (size_t)g * 64u + lane8 * 8u;
-    const device float* ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
-    const device float* oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
+    auto wp = w + (size_t)g * 64u + lane8 * 8u;
+    auto ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
+    auto oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
 
     float wv[8], oc[8], oe[8];
     float w_ss = 0.0f;

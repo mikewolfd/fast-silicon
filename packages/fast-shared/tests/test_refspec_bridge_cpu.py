@@ -458,7 +458,12 @@ def test_structural_protocol_compatibility_with_refspec() -> None:
 
     # Direct signature checks (always run even if RefSpec is not installed).
     sig_search = inspect.signature(sidx.search_rids)
-    assert list(sig_search.parameters) == ["query_vector", "top_k", "min_cosine", "nprobe"]
+    assert list(sig_search.parameters) == [
+        "query_vector", "top_k", "min_cosine", "nprobe", "allowed_rids", "rerank_top_r"
+    ]
+    for option in ("allowed_rids", "rerank_top_r"):
+        assert sig_search.parameters[option].default is None
+        assert sig_search.parameters[option].kind == inspect.Parameter.KEYWORD_ONLY
     assert sig_search.parameters["top_k"].default == 40
     assert sig_search.parameters["min_cosine"].default == 0.55
     assert sig_search.parameters["nprobe"].default == 24

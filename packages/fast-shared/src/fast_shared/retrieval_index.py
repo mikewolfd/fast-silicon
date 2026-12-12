@@ -31,10 +31,12 @@ from typing import Any, Literal
 import numpy as np
 
 from . import cpu_kernels as _cpu_kernels
+from ._vpack_common import VALID_VPACK_V3_CODECS as VALID_COMPRESSED_CODECS, VPackV3Codec as CompressedCodec
 from .cpu_kernels import (
     NF4_DEFAULT_RHT_SEED,
     CpuBackendMode,
     get_cpu_retrieval_lib,
+    rerank_dense_fp16_candidates_fast,
     resolve_cpu_backend,
     rht_transform_cpu,
 )
@@ -71,8 +73,6 @@ NF4_MIDPOINTS_I8: np.ndarray = np.array(
     dtype=np.float32,
 )
 NF4_GAUSS_SCALE: float = 46.47600
-VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
-CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
 EMB2_Q512_QR_VECTOR_SPACE: str = "emb2_q512_qr_v1"
 VALID_VECTOR_SPACES: frozenset[str] = frozenset({EMB2_Q512_QR_VECTOR_SPACE})
 VectorSpace = Literal["emb2_q512_qr_v1"]
@@ -82,6 +82,7 @@ _VECTOR_SPACE_EXPECTED_DIM: dict[str, int] = {
 L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
 L5_R4_DEFAULT_COMPAND_MODE: Literal["none", "dg_55_75", "dg_65_75"] = "dg_55_75"
 _SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
+_MAXSIM_ALL_SIMS_CAP_BYTES: int = 64 * 1024 * 1024  # 64 MiB hard cap (fs-pr2h H3 / fs-ux5e)
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
     "maxsim": 0,
@@ -100,6 +101,45 @@ _COMPACT_MMAP_ALIGN: int = 64
 def _align64(offset: int) -> int:
     rem = offset % 64
     return offset if rem == 0 else offset + (64 - rem)
+
+
+def _write_aligned_shard(
+    out_dir: Path,
+    magic: bytes,
+    arrays: list[tuple[str, np.ndarray | None]],
+    *,
+    filename: str = "index.bin",
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Atomically write contiguous array sections with 64-byte alignment."""
+    sections: dict[str, dict[str, Any]] = {}
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(magic.ljust(64, b"\x00"))
+            cursor = fh.tell()
+            for name, arr in arrays:
+                if arr is None:
+                    continue
+                contig = np.ascontiguousarray(arr)
+                offset = _align64(cursor)
+                fh.write(bytes(offset - cursor))
+                fh.write(contig)
+                sections[name] = {
+                    "offset": offset,
+                    "nbytes": contig.nbytes,
+                    "dtype": contig.dtype.str,
+                    "shape": list(contig.shape),
+                }
+                cursor = offset + contig.nbytes
+                # Release a strided section's copy before converting the next one.
+                del contig
+            total_bytes = _align64(cursor)
+            fh.write(bytes(total_bytes - cursor))
+        os.replace(tmp_name, out_dir / filename)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return sections, total_bytes
 
 
 def _exact_topk_row(
@@ -191,19 +231,29 @@ def pack_allow_bitset(
     Bit `(doc_id % 64)` of word `(doc_id // 64)` is `1` iff `doc_id` is allowed.
     Integer IDs outside `[0, n_docs)` are ignored; duplicates are idempotent.
     """
+    words, _ = _pack_allow_filter(allow_ids, n_docs, include_ids=False)
+    assert words is not None
+    return words
+
+
+def _pack_allow_filter(
+    allow_ids: Iterable[int] | np.ndarray,
+    n_docs: int,
+    *,
+    include_ids: bool,
+    skip_sparse_words: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Pack membership and optionally enumerate it from the same validated input."""
     if isinstance(n_docs, (bool, np.bool_)) or not isinstance(n_docs, (int, np.integer)) or int(n_docs) < 0:
         raise ValueError(f"n_docs must be a non-negative integer, got {n_docs!r}")
     n = int(n_docs)
     n_words = (n + 63) // 64
     if n == 0:
-        return np.empty((0,), dtype=np.uint64)
+        ids = np.empty(0, dtype=np.int32) if include_ids else None
+        return np.empty(0, dtype=np.uint64), ids
 
     if isinstance(allow_ids, np.ndarray):
         arr = allow_ids
-    elif isinstance(allow_ids, (set, frozenset)):
-        if not allow_ids:
-            return np.zeros((n_words,), dtype=np.uint64)
-        arr = np.asarray(list(allow_ids))
     elif isinstance(allow_ids, Sequence) and not isinstance(allow_ids, (str, bytes, bytearray)):
         arr = np.asarray(allow_ids)
     elif isinstance(allow_ids, Iterable) and not isinstance(allow_ids, (str, bytes, bytearray)):
@@ -218,90 +268,62 @@ def pack_allow_bitset(
             raise ValueError(
                 f"Boolean allow_mask must be 1D of length n_docs={n}, got shape {arr.shape}"
             )
-        pad = n_words * 64 - n
-        b = np.pad(arr, (0, pad), mode="constant", constant_values=False) if pad else arr
-        packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
-        return np.ascontiguousarray(
-            packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
-        )
+        mask = arr
+    else:
+        if arr.ndim > 1:
+            raise ValueError(f"allow_ids must be 1D, got shape {arr.shape}")
+        if arr.size == 0:
+            ids = np.empty(0, dtype=np.int32) if include_ids else None
+            words = None if skip_sparse_words else np.zeros(n_words, dtype=np.uint64)
+            return words, ids
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"allow_ids must contain integers or booleans, got dtype={arr.dtype}")
+        valid = arr[(arr >= 0) & (arr < n)].astype(np.int64, copy=False)
+        if valid.size * 16 < n:
+            ids = np.unique(valid).astype(np.int32) if include_ids else None
+            if skip_sparse_words:
+                return None, ids
+            words = np.zeros(n_words, dtype=np.uint64)
+            if valid.size:
+                bits = np.uint64(1) << (valid & 63).astype(np.uint64)
+                np.bitwise_or.at(words, valid >> 6, bits)
+            return words, ids
+        mask = np.zeros(n, dtype=np.bool_)
+        mask[valid] = True
 
-    if arr.ndim > 1:
-        raise ValueError(f"allow_ids must be 1D, got shape {arr.shape}")
-    if arr.size == 0:
-        return np.zeros((n_words,), dtype=np.uint64)
-    if not np.issubdtype(arr.dtype, np.integer):
-        raise ValueError(
-            f"allow_ids must contain integers or booleans, got dtype={arr.dtype}"
-        )
-    ids_i64 = arr.astype(np.int64, copy=False)
-    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n)]
-    if valid.size == 0:
-        return np.zeros((n_words,), dtype=np.uint64)
-    if valid.size * 16 < n:
-        out = np.zeros((n_words,), dtype=np.uint64)
-        u_ids = valid.astype(np.uint64, copy=False)
-        np.bitwise_or.at(out, u_ids >> np.uint64(6), np.uint64(1) << (u_ids & np.uint64(63)))
-        return out
-    mask = np.zeros((n,), dtype=np.bool_)
-    mask[valid] = True
-    pad = n_words * 64 - n
-    b = np.pad(mask, (0, pad), mode="constant", constant_values=False) if pad else mask
-    packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
-    return np.ascontiguousarray(
-        packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
-    )
+    packed = np.packbits(mask, bitorder="little")
+    tail_bytes = (-packed.size) % 8
+    if tail_bytes:
+        packed = np.pad(packed, (0, tail_bytes))
+    words = packed.view("<u8").astype(np.uint64, copy=False)
+    ids = np.flatnonzero(mask).astype(np.int32) if include_ids else None
+    return words, ids
 
 
 def _resolve_allow_filter(
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
     allow_mask: np.ndarray | None,
     n_docs: int,
+    *,
+    skip_sparse_words: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Validate and resolve `(allow_ids, allow_mask)` -> `(allow_bitset_u64, sorted_allowed_ids_i32)`."""
-    if allow_ids is None and allow_mask is None:
-        return None, None
-    if allow_ids is not None and allow_mask is not None:
-        raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
-
+    """Return sorted IDs and packed words. ID-driven scans can omit sparse words."""
     if allow_mask is not None:
-        mask_arr = np.asarray(allow_mask)
-        if mask_arr.dtype != np.bool_ or mask_arr.ndim != 1 or int(mask_arr.shape[0]) != int(n_docs):
+        if allow_ids is not None:
+            raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
+        mask = np.asarray(allow_mask)
+        if mask.dtype != np.bool_ or mask.ndim != 1 or mask.size != n_docs:
             raise ValueError(
                 f"allow_mask must be a 1D bool array of length {n_docs}, "
-                f"got shape={mask_arr.shape}, dtype={mask_arr.dtype}"
+                f"got shape={mask.shape}, dtype={mask.dtype}"
             )
-        bitset = pack_allow_bitset(mask_arr, n_docs)
-        allowed_i32 = np.flatnonzero(mask_arr).astype(np.int32)
-        return bitset, allowed_i32
-
-    assert allow_ids is not None
+        return _pack_allow_filter(mask, n_docs, include_ids=True)
+    if allow_ids is None:
+        return None, None
     if isinstance(allow_ids, np.ndarray) and allow_ids.dtype == np.bool_:
-        if allow_ids.ndim != 1 or int(allow_ids.shape[0]) != int(n_docs):
-            raise ValueError(
-                f"Boolean allow_ids must be 1D of length {n_docs}, got shape {allow_ids.shape}"
-            )
-        bitset = pack_allow_bitset(allow_ids, n_docs)
-        allowed_i32 = np.flatnonzero(allow_ids).astype(np.int32)
-        return bitset, allowed_i32
-
-    bitset = pack_allow_bitset(allow_ids, n_docs)
-    if n_docs == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    if isinstance(allow_ids, np.ndarray):
-        arr = allow_ids
-    elif isinstance(allow_ids, (set, frozenset)):
-        arr = np.asarray(list(allow_ids), dtype=np.int64) if allow_ids else np.empty((0,), dtype=np.int64)
-    else:
-        arr = np.asarray(list(allow_ids) if not isinstance(allow_ids, Sequence) else allow_ids)
-    if arr.dtype == np.bool_:
-        return bitset, np.flatnonzero(arr).astype(np.int32)
-    if arr.size == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    ids_i64 = arr.astype(np.int64, copy=False)
-    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n_docs)]
-    if valid.size == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    return bitset, np.unique(valid).astype(np.int32)
+        if allow_ids.ndim != 1 or allow_ids.size != n_docs:
+            raise ValueError(f"Boolean allow_ids must be 1D of length {n_docs}, got shape {allow_ids.shape}")
+    return _pack_allow_filter(allow_ids, n_docs, include_ids=True, skip_sparse_words=skip_sparse_words)
 
 
 def validate_vector_space(
@@ -1318,7 +1340,6 @@ class CompactRetrievalIndex:
         """Persist this index as a 64-byte-aligned binary shard + JSON header for zero-copy multi-worker `mmap`."""
         out_dir = Path(dir_path).expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
-        bin_path = out_dir / "index.bin"
         manifest_path = out_dir / "manifest.json"
 
         raw_arrays: list[tuple[str, np.ndarray | None]] = [
@@ -1332,43 +1353,7 @@ class CompactRetrievalIndex:
             ("window_to_doc", self.window_to_doc),
         ]
 
-        sections: dict[str, dict[str, Any]] = {}
-        payloads: list[tuple[str, int, bytes]] = []
-        cursor = _COMPACT_MMAP_ALIGN  # Reserve 64-byte magic prefix so file is always >= 64B & aligned
-        for name, arr in raw_arrays:
-            if arr is None:
-                continue
-            contig = np.ascontiguousarray(arr)
-            off = _align64(cursor)
-            raw_bytes = contig.tobytes()
-            sections[name] = {
-                "offset": int(off),
-                "nbytes": int(len(raw_bytes)),
-                "dtype": contig.dtype.str,
-                "shape": [int(s) for s in contig.shape],
-            }
-            payloads.append((name, off, raw_bytes))
-            cursor = off + len(raw_bytes)
-        total_bytes = _align64(cursor)
-
-        fd_bin, tmp_bin_name = tempfile.mkstemp(prefix=".index.bin.", suffix=".tmp", dir=str(out_dir))
-        os.close(fd_bin)
-        tmp_bin = Path(tmp_bin_name)
-        try:
-            with tmp_bin.open("wb") as fh:
-                fh.write(_COMPACT_MMAP_MAGIC + b"\x00" * (_COMPACT_MMAP_ALIGN - len(_COMPACT_MMAP_MAGIC)))
-                for _, off, raw_bytes in payloads:
-                    pad = off - fh.tell()
-                    if pad > 0:
-                        fh.write(b"\x00" * pad)
-                    fh.write(raw_bytes)
-                tail_pad = total_bytes - fh.tell()
-                if tail_pad > 0:
-                    fh.write(b"\x00" * tail_pad)
-            os.replace(tmp_bin, bin_path)
-        except BaseException:
-            tmp_bin.unlink(missing_ok=True)
-            raise
+        sections, total_bytes = _write_aligned_shard(out_dir, _COMPACT_MMAP_MAGIC, raw_arrays)
 
         manifest: dict[str, Any] = {
             "schemaVersion": _COMPACT_MMAP_SCHEMA_VERSION,
@@ -2152,38 +2137,22 @@ class CompactRetrievalIndex:
         assert self.rerank_fp16 is not None
         rr_f16 = self.rerank_fp16
         q_n = int(q_trunc.shape[0])
-        out_idx = np.full((q_n, k), -1, dtype=np.int32)
-        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         if q_n == 0 or int(cand_idx.shape[1]) == 0:
-            return out_idx, out_sc
+            return np.full((q_n, k), -1, dtype=np.int32), np.full((q_n, k), -1e30, dtype=np.float32)
 
         if self.doc_offsets is None:
-            has_sentinel = bool(np.any(cand_idx < 0))
-            if not has_sentinel:
-                n_c = int(cand_idx.shape[1])
-                take = min(k, n_c)
-                gathered_f32 = np.take(rr_f16, cand_idx, axis=0).astype(np.float32)
-                scores_mat = np.matmul(gathered_f32, q_trunc[:, :, None])[..., 0].astype(np.float32, copy=False)
-                for qi in range(q_n):
-                    row_ids = cand_idx[qi]
-                    row_scs = scores_mat[qi]
-                    order = np.lexsort((row_ids, -row_scs))[:take]
-                    out_idx[qi, :take] = row_ids[order]
-                    out_sc[qi, :take] = row_scs[order]
-                return out_idx, out_sc
+            return rerank_dense_fp16_candidates_fast(
+                q_trunc,
+                rr_f16,
+                cand_idx,
+                k=int(k),
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
 
-            for qi in range(q_n):
-                row_c = cand_idx[qi]
-                valid_c = row_c[row_c >= 0]
-                n_c = int(valid_c.size)
-                if n_c == 0:
-                    continue
-                sc_c = (rr_f16[valid_c].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
-                take = min(k, n_c)
-                order = np.lexsort((valid_c, -sc_c))[:take]
-                out_idx[qi, :take] = valid_c[order]
-                out_sc[qi, :take] = sc_c[order]
-            return out_idx, out_sc
+        out_idx = np.full((q_n, k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
 
         offs = self.doc_offsets
         for qi in range(q_n):
@@ -4027,14 +3996,16 @@ def build_compressed_index(
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
+    rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     pq_iters: int = 12,
     l5_encoder: L5EncoderMode = "B2_4x2",
     l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
     fallback_to_e8: bool = False,
+    e8_fused_encode: bool = False,
     use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
 ) -> Any:
-    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, or `l5_r4`)."""
+    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, or dense-only `e8q_c4`)."""
     from .vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
 
     return CompressedVPackIndex.build(
@@ -4043,11 +4014,13 @@ def build_compressed_index(
         doc_offsets=doc_offsets,
         fwht_seed=fwht_seed,
         include_rerank_fp16=include_rerank_fp16,
+        rerank_precision=rerank_precision,
         pq_iters=pq_iters,
         l5_encoder=l5_encoder,
         l5_compand_mode=l5_compand_mode,
         fallback_to_e8=fallback_to_e8,
         use_metal=use_metal,
+        e8_fused_encode=e8_fused_encode,
         vector_space=vector_space,
     )
 
@@ -4079,6 +4052,10 @@ def search_compressed_dense(
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = None,
     query_bits: int = 4,
+    use_rerank: bool = True,
+    l5_split_r512: bool = False,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
     query_vector_space: str | None = None,
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,
@@ -4092,6 +4069,10 @@ def search_compressed_dense(
         rerank_fp16=rerank_fp16,
         use_metal=use_metal,
         query_bits=query_bits,
+        use_rerank=use_rerank,
+        l5_split_r512=l5_split_r512,
+        cpu_backend=cpu_backend,
+        max_threads=max_threads,
         query_vector_space=query_vector_space,
         allow_ids=allow_ids,
         allow_mask=allow_mask,
@@ -4298,47 +4279,81 @@ def _exact_fp16_maxsim_small_bypass(
     rr_store: np.ndarray,
     offs: np.ndarray,
     k: int,
+    *,
+    max_all_sims_bytes: int = _MAXSIM_ALL_SIMS_CAP_BYTES,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact vectorized FP16 MaxSim bypass when `eff_r >= n_docs` and `n_vecs <= 8192` (`fs-pr2h`)."""
+    """Exact vectorized FP16 MaxSim bypass when `eff_r >= n_docs` and `n_vecs <= 8192` (`fs-pr2h` H3 / `fs-ux5e`).
+
+    Chunks `all_sims` across query batches (and query tokens for very long queries) so peak
+    similarity-matrix scratch never exceeds `max_all_sims_bytes` (default `64 MiB`).
+    """
     n_q, q_toks, dim = int(q3.shape[0]), int(q3.shape[1]), int(q3.shape[2])
     n_docs = max(0, int(offs.size) - 1)
+    n_vecs = int(rr_store.shape[0])
     eff_k = min(int(k), n_docs)
     out_idx = np.full((n_q, k), -1, dtype=np.int32)
     out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
     if n_q == 0 or n_docs == 0:
         return out_idx, out_sc
 
-    q_f16 = q3.astype(np.float16).astype(np.float32).reshape(n_q * q_toks, dim)
-    rr_f32 = rr_store.astype(np.float32)
-    all_sims = (q_f16 @ rr_f32.T).astype(np.float32).reshape(n_q, q_toks, rr_store.shape[0])
-
     lens = np.diff(offs)
     has_empty = bool(np.any(lens == 0))
     doc_scores = np.full((n_q, n_docs), -1e30, dtype=np.float32)
-    if not has_empty and rr_store.shape[0] > 0:
-        per_tok_max = np.maximum.reduceat(all_sims, offs[:-1], axis=2)
-        doc_scores = np.sum(per_tok_max, axis=1, dtype=np.float32)
-    else:
-        nonempty = np.flatnonzero(lens > 0)
-        if nonempty.size > 0 and rr_store.shape[0] > 0:
-            starts = offs[nonempty]
-            ends = offs[nonempty + 1]
-            for d_id, j0, j1 in zip(nonempty.tolist(), starts.tolist(), ends.tolist()):
-                doc_scores[:, d_id] = np.sum(np.max(all_sims[:, :, j0:j1], axis=2), axis=1, dtype=np.float32)
+    nonempty = np.flatnonzero(lens > 0) if has_empty else None
+    if q_toks == 0:
+        if not has_empty:
+            doc_scores.fill(np.float32(0.0))
+        elif nonempty is not None and nonempty.size > 0:
+            doc_scores[:, nonempty] = np.float32(0.0)
+    elif n_vecs > 0:
+        rr_f32 = rr_store.astype(np.float32)
+        max_elems = max(1, int(max_all_sims_bytes) // 4)
+        per_q_elems = q_toks * n_vecs
+        starts = offs[nonempty].tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+        ends = offs[nonempty + 1].tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+        nonempty_list = nonempty.tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+
+        if per_q_elems <= max_elems:
+            q_chunk = max(1, min(n_q, max_elems // per_q_elems))
+            for q0 in range(0, n_q, q_chunk):
+                q1 = min(q0 + q_chunk, n_q)
+                cq = q1 - q0
+                q_f16 = q3[q0:q1].astype(np.float16).astype(np.float32).reshape(cq * q_toks, dim)
+                all_sims = (q_f16 @ rr_f32.T).astype(np.float32).reshape(cq, q_toks, n_vecs)
+                if not has_empty:
+                    per_tok_max = np.maximum.reduceat(all_sims, offs[:-1], axis=2)
+                    doc_scores[q0:q1] = np.sum(per_tok_max, axis=1, dtype=np.float32)
+                elif nonempty_list:
+                    for d_id, j0, j1 in zip(nonempty_list, starts, ends):
+                        doc_scores[q0:q1, d_id] = np.sum(
+                            np.max(all_sims[:, :, j0:j1], axis=2), axis=1, dtype=np.float32
+                        )
+        else:
+            qt_chunk = max(1, max_elems // n_vecs)
+            if not has_empty:
+                doc_scores.fill(np.float32(0.0))
+            elif nonempty is not None and nonempty.size > 0:
+                doc_scores[:, nonempty] = np.float32(0.0)
+            for qi in range(n_q):
+                for qt0 in range(0, q_toks, qt_chunk):
+                    qt1 = min(qt0 + qt_chunk, q_toks)
+                    q_f16 = q3[qi, qt0:qt1].astype(np.float16).astype(np.float32)
+                    all_sims_2d = (q_f16 @ rr_f32.T).astype(np.float32)
+                    if not has_empty:
+                        per_tok_max = np.maximum.reduceat(all_sims_2d, offs[:-1], axis=1)
+                        doc_scores[qi] += np.sum(per_tok_max, axis=0, dtype=np.float32)
+                    elif nonempty_list:
+                        for d_id, j0, j1 in zip(nonempty_list, starts, ends):
+                            doc_scores[qi, d_id] += np.float32(
+                                np.sum(np.max(all_sims_2d[:, j0:j1], axis=1), dtype=np.float32)
+                            )
 
     all_docs = np.arange(n_docs, dtype=np.int32)
     for qi in range(n_q):
         row = doc_scores[qi]
-        if eff_k < n_docs:
-            part = np.argpartition(-row, eff_k - 1)[:eff_k].astype(np.int32)
-            sub_sc = row[part]
-            order = np.lexsort((part, -sub_sc))
-            out_idx[qi, :eff_k] = part[order]
-            out_sc[qi, :eff_k] = sub_sc[order]
-        else:
-            order = np.lexsort((all_docs, -row))
-            out_idx[qi, :eff_k] = all_docs[order]
-            out_sc[qi, :eff_k] = row[order]
+        order = np.lexsort((all_docs, -row))[:eff_k]
+        out_idx[qi, :eff_k] = all_docs[order]
+        out_sc[qi, :eff_k] = row[order]
     return out_idx, out_sc
 
 
@@ -4659,6 +4674,17 @@ def search_compressed_maxsim(
         prune_mode=prune_mode,
         siftmax_t_sigma=siftmax_t_sigma,
     )
+
+
+def as_ivf_query_batch(index: Any, vectors: np.ndarray) -> np.ndarray:
+    """Adapt one embedding per query to the token axis expected by IVF MaxSim."""
+    from .vpack_ivf import IVFMaxSimIndex
+
+    if isinstance(index, IVFMaxSimIndex):
+        return vectors[:, None, :] if vectors.ndim == 2 else vectors
+    if vectors.ndim == 3:
+        raise ValueError(f"3D multi-token query_vecs shape {vectors.shape} is not supported on this IVF search path")
+    return vectors
 
 
 def build_ivf_index(

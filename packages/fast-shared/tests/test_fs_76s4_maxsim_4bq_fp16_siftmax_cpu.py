@@ -551,8 +551,8 @@ def test_siftmax_filters_nan_ties_fallbacks_append_and_mmap(tmp_path: Path) -> N
     q = _l2_norm(rng.standard_normal((6, dim)))
     q_f16 = q.astype(np.float16).astype(np.float32)
 
-    # allow_bitset at 0%, 10%, 50%, 100%
-    for sel_pct in (0, 10, 50, 100):
+    # Empty, sparse and dense ID lists must match packed membership under pruning.
+    for sel_pct in (0, 5, 10, 50, 100):
         if sel_pct == 0:
             allowed = np.empty((0,), dtype=np.int32)
         elif sel_pct == 100:
@@ -563,6 +563,11 @@ def test_siftmax_filters_nan_ties_fallbacks_append_and_mmap(tmp_path: Path) -> N
         ti, ts = idx.search_maxsim(
             q, k=6, use_metal=False, allow_bitset=bs, prune_mode="siftmax", siftmax_t_sigma=float("inf")
         )
+        li, ls = idx.search_maxsim(
+            q, k=6, use_metal=False, allow_ids=allowed, prune_mode="siftmax", siftmax_t_sigma=float("inf")
+        )
+        np.testing.assert_array_equal(li, ti)
+        np.testing.assert_array_equal(ls.view(np.uint32), ts.view(np.uint32))
         if sel_pct == 0:
             assert np.all(ti == -1) and np.all(ts <= -1e29)
         else:

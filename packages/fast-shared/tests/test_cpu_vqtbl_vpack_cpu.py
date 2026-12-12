@@ -145,6 +145,29 @@ def test_pq4d_c16_pack_blocks_bit_exact_across_backends(dim: int, n_vecs: int) -
     assert np.array_equal(p_auto, p_np)
 
 
+@pytest.mark.parametrize("dim", [4088, 4096])
+def test_pq4d_lut6_packed_accumulator_carries(dim: int) -> None:
+    # Adjacent bytes contribute different totals. At 4096 dimensions the
+    # largest document's 6-bit sum reaches 64,512 before dequantization.
+    n = 61
+    pattern = np.array([0x00, 0xFF, 0xF0, 0xFF, 0x0F, 0x00, 0xFF], np.uint8)
+    codes = np.resize(pattern, 64).reshape(2, 1, 32)
+    blocks = np.broadcast_to(codes, (2, dim // 8, 32)).copy()
+    queries = np.broadcast_to(np.array([0.5, 1, 2, 4], np.float32)[:, None], (4, dim)).copy()
+    book = np.zeros((16, 4), np.float32)
+    book[15] = 1
+    scale_bias = np.zeros((n, 2), np.float16)
+    scale_bias[:, 0] = 1
+    scores = pq4d_c16_score_dense_fastscan(
+        queries, np.zeros(4, np.float32), book, blocks, scale_bias,
+        num_vectors=n, lut_bits=6, cpu_backend="auto", max_threads=4,
+    )
+    docs = codes.reshape(-1)[:n]
+    groups = ((docs & 15) == 15).astype(np.int32) + ((docs >> 4) == 15)
+    expected = queries[:, :1] * (groups * (dim // 2))
+    np.testing.assert_allclose(scores, expected, rtol=2e-7, atol=0)
+
+
 @pytest.mark.parametrize("dim", [128, 384, 1024])
 @pytest.mark.parametrize("n_vecs", [1, 31, 32, 33, 133])
 @pytest.mark.parametrize("use_scale_bias", [True, False])
@@ -951,7 +974,7 @@ def test_fastscan_q_chunk_boundary_and_parallel_topk_heap_merge() -> None:
         assert float(np.max(np.abs(l5_fs[qi] - l5_ref[qi, exp_f]))) <= 2e-5
 
 
-def test_fastscan_nan_and_inf_query_propagation_and_topk_safety() -> None:
+def test_fastscan_nan_and_inf_query_propagation_and_topk_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify NaN/±Inf queries never trigger llrint/comparator UB, propagate NaN in dense scores,
     and produce empty (-1, -1e30) Top-K results with zero bogus finite hits across all backends."""
     rng = np.random.default_rng(8803)
@@ -1011,19 +1034,15 @@ def test_fastscan_nan_and_inf_query_propagation_and_topk_safety() -> None:
     docs = _unit_vecs(rng, 48, 128)
     idx_rr = CompressedVPackIndex.build(docs, codec="l5_r4", include_rerank_fp16=True, use_metal=False)
     import fast_shared.vpack_compressed as vc
-    orig_prep = vc.prepare_queries_cpu
+    original_rotate = vc.fwht128x2
 
-    def _prep_first_nan(q2, mu, r1, r2):
-        qr, qb, qn, qconst = orig_prep(q2, mu, r1, r2)
-        qr = qr.copy()
-        qr[0, 5] = np.nan
-        return qr, qb, qn, qconst
+    def rotate_first_nan(centered, r1, r2):
+        rotated = original_rotate(centered, r1, r2)
+        rotated[0, 5] = np.nan
+        return rotated
 
-    vc.prepare_queries_cpu = _prep_first_nan  # type: ignore[assignment]
-    try:
-        ti_rr, ts_rr = idx_rr.search_dense(np.vstack([docs[0], docs[3]]), k=4, use_metal=False)
-    finally:
-        vc.prepare_queries_cpu = orig_prep  # type: ignore[assignment]
+    monkeypatch.setattr(vc, "fwht128x2", rotate_first_nan)
+    ti_rr, ts_rr = idx_rr.search_dense(np.vstack([docs[0], docs[3]]), k=4, use_metal=False)
     assert np.all(ti_rr[0] == -1) and np.all(ts_rr[0] == np.float32(-1e30))
     assert int(ti_rr[1, 0]) == 3 and np.isfinite(ts_rr[1, 0])
 
@@ -1335,3 +1354,53 @@ def test_compact_retrieval_index_nan_safety_and_dense_boundary_ties_cpu() -> Non
     idx_i8_nan.scales_f16[3] = np.float16(0.01)
     ni, ns = idx_i8_nan.search(base_docs[3], k=4)
     assert int(ni[0]) == 3 and np.all(ni[1:] == -1) and np.all(ns[1:] == np.float32(-1e30))
+
+
+def test_pq4d_lut6_batched_selection_matches_small_groups() -> None:
+    """Exercise multiple selection slabs, tied scores, sentinels and a short final block."""
+    from fast_shared.cpu_kernels import resolve_cpu_backend
+
+    if resolve_cpu_backend("auto") != "avx2":
+        pytest.skip("the AVX2 slab selection path needs native AVX2")
+    rng = np.random.default_rng(92171)
+    count, dim = 2051, 384
+    blocks = rng.integers(0, 256, ((count + 31) // 32, dim // 8, 32), dtype=np.uint8)
+    blocks[16:32] = blocks[:16]
+    book = rng.standard_normal((16, 4)).astype(np.float32)
+    queries = rng.standard_normal((36, dim)).astype(np.float32)
+    const = rng.standard_normal(len(queries)).astype(np.float32)
+    sb = np.column_stack((rng.uniform(0.9, 1.1, count), rng.uniform(-0.6, -0.4, count))).astype(np.float16)
+    sb[512:1024] = sb[:512]
+    sb[1025] = (0, 1)
+    kwargs = dict(num_vectors=count, k=11, lut_bits=6, polish_extra=0, cpu_backend="avx2", max_threads=1)
+    ids, scores = pq4d_c16_topk_dense_fastscan(queries, const, book, blocks, sb, **kwargs)
+    for offset in range(0, len(queries), 4):
+        group = slice(offset, offset + 4)
+        want_ids, want_scores = pq4d_c16_topk_dense_fastscan(queries[group], const[group], book, blocks, sb, **kwargs)
+        np.testing.assert_array_equal(ids[group], want_ids)
+        np.testing.assert_array_equal(scores[group].view(np.uint32), want_scores.view(np.uint32))
+
+
+def test_pq4d_short_batches_match_serial_across_worker_boundaries():
+    # Enough work to enter native parallel scanning even at Q=4. Repeated
+    # rows force score ties across worker partitions and a partial last block.
+    rng = np.random.default_rng(4129)
+    n, dim = 8195, 512
+    queries = _unit_vecs(rng, 16, dim)
+    constants = np.ones(16, dtype=np.float32)
+    codes = rng.integers(0, 2**32, (97, dim // 32), dtype=np.uint32)
+    codes = np.resize(codes, (n, dim // 32))
+    blocks = pack_pq4d_c16_fastscan_blocks(codes)
+    book = rng.standard_normal((16, 4), dtype=np.float32)
+
+    def run(q, threads):
+        return pq4d_c16_topk_dense_fastscan(
+            queries[:q], constants[:q], book, blocks, num_vectors=n,
+            k=128, polish_extra=48, raw_codes=codes, max_threads=threads,
+        )
+
+    ids, scores = run(16, 1)
+    for count in (3, 4, 5, 7, 8, 12, 15, 16):
+        got_ids, got_scores = run(count, 4)
+        np.testing.assert_array_equal(got_ids, ids[:count])
+        np.testing.assert_array_equal(got_scores, scores[:count])

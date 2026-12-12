@@ -3332,6 +3332,16 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         "doc_offsets": "const device int*",
         "cand_ids": "const device int*",
     }
+    for dim in range(128, 2049, 128):
+        for output in ("rotate", "signs"):
+            ctx.capture_one(
+                f"vpack_q_fwht_{output}_d{dim}",
+                vp,
+                lambda dim=dim, output=output: vp._build_q_center_fwht_pack_kernel(dim, output=output),
+                hot_path="vpack query preparation",
+                t_metal="float",
+                buf_overrides={**vp_ov, "q_bits": "device uint*"},
+            )
     ctx.capture_one(
         "vpack_q_fwht_pack_d512",
         vp,
@@ -3386,6 +3396,147 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         hot_path="vpack FP16 dense rerank",
         t_metal="half",
         buf_overrides=vp_ov,
+    )
+    ctx.capture_one(
+        "vpack_packed10_dense_rerank_d1024",
+        vp._vpack_packed10,
+        lambda: vp._vpack_packed10._metal_kernel(1024),
+        hot_path="vpack packed10 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
+    from fast_shared import _vpack_e8_encode_metal as fused_e8
+    from fast_shared import _vpack_grouped9 as grouped9
+
+    for exact in (False, True):
+        inputs = {"exponent": "const device float*"} if exact else {
+            "src": "const device float*", "norms": "const device float*", "flags": "device uint*",
+        }
+        for dim in (128, 384, 512, 768, 1024):
+            descriptor = fused_e8.kernel_spec(dim, exact=exact)
+            ctx.add_captured(
+                descriptor["name"], descriptor, hot_path="vpack E8 fused index build",
+                t_metal="float",
+                buf_overrides={
+                    **inputs, "xn": "const device float*", "alphas": "const device float*",
+                    "codes": "device uint*", "selected": "device half*",
+                },
+            )
+
+    ctx.capture_one(
+        "vpack_grouped9_dense_rerank_d1024",
+        grouped9,
+        lambda: grouped9.metal_kernel(1024),
+        hot_path="vpack grouped9 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "gw1b_maxsim_batch_u4_max",
+        vp,
+        lambda: vp._build_gw1b_maxsim_batch_kernel(512, agg_max=True),
+        hot_path="vpack GW1B batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "q_bits": "const device uint*",
+            "q_norm": "const device float*",
+            "q_const": "const device float*",
+            "d_bits": "const device uint*",
+            "d_norms": "const device half*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    for dim in range(128, 1025, 128):
+        for sb in (False, True):
+            ctx.capture_one(
+                f"pq4d_maxsim_lut8_d{dim}_sb{int(sb)}", vp,
+                lambda dim=dim, sb=sb: vp._build_pq4d_c16_maxsim_lut_kernel(
+                    dim, subtract_cb_half_n2=not sb, q_tile=8
+                ),
+                hot_path="PQ4D short query LUT", t_metal="float",
+                buf_overrides={"T_t": "device float*"},
+            )
+            for agg_max in (False, True):
+                ctx.capture_one(
+                    f"pq4d_maxsim_q8_d{dim}_sb{int(sb)}_max{int(agg_max)}", vp,
+                    lambda dim=dim, sb=sb, agg_max=agg_max: vp._build_pq4d_c16_maxsim_q8_kernel(
+                        dim, use_scale_bias=sb, agg_max=agg_max
+                    ),
+                    hot_path="PQ4D short query scorer", t_metal="float",
+                    buf_overrides={
+                        **vp_ov, "scale_bias": "const device half*",
+                        "q_toks_param": "const device uint*", "doc_scores": "device float*",
+                    },
+                )
+    ctx.capture_one(
+        "pq4d_c16_maxsim_q16_max",
+        vp,
+        lambda: vp._build_pq4d_c16_maxsim_kernel(512, use_scale_bias=False, agg_max=True),
+        hot_path="vpack PQ4D batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "T_t": "const device float*",
+            "q_const": "const device float*",
+            "codes": "const device uint*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    for qt in (16, 32):
+        for dim in (128, 512, 768, 1024, 2048):
+            ctx.capture_one(
+                f"vpack_fp16_maxsim_rerank_qt{qt}_d{dim}",
+                vp,
+                lambda dim=dim, qt=qt: vp._build_fp16_maxsim_rerank_kernel(dim, q_tile=qt),
+                hot_path="vpack FP16 MaxSim rerank MMA (fs-ux5e)",
+                t_metal="half",
+                buf_overrides={
+                    **vp_ov,
+                    "Q_f16": "const device half*",
+                    "doc_toks_f16": "const device half*",
+                    "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*",
+                    "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
+    for dim in range(128, 2049, 128):
+        for tile in (16, 32):
+            ctx.capture_one(
+                f"vpack_grouped9_maxsim_qt{tile}_d{dim}", vp,
+                lambda dim=dim, tile=tile: vp._build_fp16_maxsim_rerank_kernel(dim, tile, grouped9=True),
+                hot_path="grouped9 MaxSim shortlist refinement", t_metal="half",
+                buf_overrides={
+                    "Q_f16": "const device half*", "high": "const device char*", "low": "const device uchar*",
+                    "scales": "const device half*", "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*", "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
+    ctx.capture_one(
+        "vpack_fp16_maxsim_sims_reduce",
+        vp,
+        lambda: vp._build_fp16_maxsim_sims_reduce_kernel(),
+        hot_path="vpack FP16 MaxSim sims reduce (fs-ux5e)",
+        t_metal="half",
+        buf_overrides={
+            **vp_ov,
+            "sims_f16": "const device half*",
+            "doc_offsets": "const device int*",
+            "params": "const device uint*",
+            "doc_scores": "device float*",
+        },
     )
 
 

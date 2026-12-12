@@ -172,3 +172,40 @@ def test_l5_r4_dense_batch_score_metal_asymmetric_and_vpack_e2e(tmp_path: Path):
         sc_q1_gpu = idx.score_dense(queries[0], use_metal=True)
         assert sc_q1_gpu.shape == (320,)
         assert float(np.max(np.abs(sc_q1_gpu - sc_q1_cpu))) <= 2e-5
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_l5_r512_mmap_scores_global_ids_and_append(tmp_path: Path, sidecar: bool):
+    from fast_shared.retrieval_index import search_compressed_dense
+
+    if _CPU_ONLY or not metal_available():
+        pytest.skip("Requires Metal")
+    rng = np.random.default_rng(876)
+    docs = l2_normalize_f32(rng.standard_normal((768, 128)).astype(np.float32))
+    docs[0] = 0
+    path = tmp_path / "split.vpack"
+    write_vpack_v3(path, docs, codec="l5_r4", l5_compand_mode="none",
+                   include_rerank_fp16=sidecar, rerank_sidecar=sidecar)
+    query = docs[-1]
+    with open_vpack_v3(path) as handle:
+        index = handle.index
+        # Filters, batched queries, large depth and default calls retain full search.
+        for q, options in [(query, {"allow_ids": [1, 20, 40]}), (docs[1:3], {}),
+                           (query, {"k": 513}), (query, {"use_metal": False})]:
+            expected = index.search_dense(q, **options)
+            actual = handle.search_dense(q, l5_split_r512=True, **options)
+            np.testing.assert_array_equal(actual[0], expected[0])
+            np.testing.assert_allclose(actual[1], expected[1])
+        assert "l5_sign_scan" not in index._mlx_cache
+
+        ids, scores = search_compressed_dense(handle, query, use_metal=True, l5_split_r512=True)
+        assert ids[0] == len(docs) - 1
+        assert index._mlx_cache["l5_sign_scan"][1][0].item() == -1
+        ref = docs @ query if sidecar else index.score_dense(query, use_metal=True)
+        np.testing.assert_allclose(scores, ref[ids], atol=8e-4 if sidecar else 1e-5)
+
+        new_doc = l2_normalize_f32(rng.standard_normal((1, 128)).astype(np.float32))
+        index.append(new_doc, use_metal=True)
+        assert "l5_sign_scan" not in index._mlx_cache
+        ids, _ = index.search_dense(new_doc, k=1, use_metal=True, l5_split_r512=True)
+        assert ids.tolist() == [[len(docs)]]

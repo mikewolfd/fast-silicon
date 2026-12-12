@@ -62,6 +62,21 @@ _HIST11_METAL_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
 
+inline float4 _load_f4(const device float* p) {
+    return float4(*(const device packed_float4*)p);
+}
+inline float4 _load_f4(const constant float* p) {
+    return float4(*(const constant packed_float4*)p);
+}
+
+union _Hist11TgAlias {
+    atomic_uint hist[2048];
+    struct {
+        int idx[1024];
+        uint ord[1024];
+    } bnd;
+};
+
 // Bit-level IEEE-754 NaN test (safe under fast-math optimization flags).
 inline bool is_nan_bits(float x) {
     return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
@@ -115,12 +130,12 @@ def _build_hist11_fp16bin_topk_f32_kernel():
         return;
     }
 
-    const device float* row_sc = scores + size_t(row) * size_t(N);
+    auto row_sc = scores + size_t(row) * size_t(N);
 
-    // 8 KiB histogram + 8 KiB boundary buffer = 16 KiB threadgroup SRAM.
-    threadgroup atomic_uint tg_hist[2048];
-    threadgroup int tg_bnd_idx[MAX_BND];
-    threadgroup uint tg_bnd_ord[MAX_BND];
+    // Single 8 KiB aliased SRAM buffer: Pass-1 histogram (`tg_buf.hist[2048]`),
+    // aliased in Pass 2 (`fits_sram`) to `tg_buf.bnd.{idx,ord}[1024]`, or reused by
+    // overflow radix passes. Total static TG SRAM: 8,192 + 32 + 28 = 8,252 B (<= 16 KiB cliff).
+    threadgroup _Hist11TgAlias tg_buf;
     threadgroup uint sg_sums[8];
     threadgroup uint sh_bthresh;
     threadgroup uint sh_nstrict;
@@ -132,22 +147,22 @@ def _build_hist11_fp16bin_topk_f32_kernel():
 
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
-        atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_buf.hist[i * 256u + tid], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Pass 1: coalesced 4-byte-aligned packed_float4 scan -> FP16-resolution 2048-bin histogram in SRAM.
     const uint vec_lim = scan_lim & ~3u;
     for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
-        float4 v4 = float4(*(const device packed_float4*)(row_sc + base));
-        atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.x)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.y)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.z)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.w)], 1u, memory_order_relaxed);
+        float4 v4 = _load_f4(row_sc + base);
+        atomic_fetch_add_explicit(&tg_buf.hist[float_to_bin11_fp16(v4.x)], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tg_buf.hist[float_to_bin11_fp16(v4.y)], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tg_buf.hist[float_to_bin11_fp16(v4.z)], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tg_buf.hist[float_to_bin11_fp16(v4.w)], 1u, memory_order_relaxed);
     }
     if (vec_lim + tid < scan_lim) {
         atomic_fetch_add_explicit(
-            &tg_hist[float_to_bin11_fp16(row_sc[vec_lim + tid])],
+            &tg_buf.hist[float_to_bin11_fp16(row_sc[vec_lim + tid])],
             1u,
             memory_order_relaxed
         );
@@ -160,7 +175,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         uint b = 2047u - (tid * 8u + j);
-        uint v = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+        uint v = atomic_load_explicit(&tg_buf.hist[b], memory_order_relaxed);
         c_loc[j] = v;
         my_sum += v;
     }
@@ -202,9 +217,12 @@ def _build_hist11_fp16bin_topk_f32_kernel():
     const uint need_bnd = (topk > n_strict) ? (topk - n_strict) : 0u;
     const bool fits_sram = (n_bnd_tot <= MAX_BND);
 
-    // Pass 2: emit strict winners (b > b_thresh) directly to out_row and stage boundary bin.
+    // Pass 2: emit strict winners (b > b_thresh) directly to out_row and stage boundary bin
+    // onto now-dead `tg_buf.bnd.{idx,ord}` (zero extra min/max cost on clean fits_sram path).
+    uint loc_min_o = 0xFFFFFFFFu;
+    uint loc_max_o = 0u;
     for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
-        float4 v4 = float4(*(const device packed_float4*)(row_sc + base));
+        float4 v4 = _load_f4(row_sc + base);
         float vs[4] = {v4.x, v4.y, v4.z, v4.w};
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
@@ -217,12 +235,12 @@ def _build_hist11_fp16bin_topk_f32_kernel():
                 if (fits_sram) {
                     uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
                     if (pos < MAX_BND) {
-                        tg_bnd_idx[pos] = int(base + j);
-                        tg_bnd_ord[pos] = o;
+                        tg_buf.bnd.idx[pos] = int(base + j);
+                        tg_buf.bnd.ord[pos] = o;
                     }
                 } else {
-                    atomic_fetch_min_explicit(&tg_bnd_min_o, o, memory_order_relaxed);
-                    atomic_fetch_max_explicit(&tg_bnd_max_o, o, memory_order_relaxed);
+                    loc_min_o = min(loc_min_o, o);
+                    loc_max_o = max(loc_max_o, o);
                     uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
                     if (pos < need_bnd) {
                         out_row[n_strict + pos] = int(base + j);
@@ -243,17 +261,25 @@ def _build_hist11_fp16bin_topk_f32_kernel():
             if (fits_sram) {
                 uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
                 if (pos < MAX_BND) {
-                    tg_bnd_idx[pos] = int(idx);
-                    tg_bnd_ord[pos] = o;
+                    tg_buf.bnd.idx[pos] = int(idx);
+                    tg_buf.bnd.ord[pos] = o;
                 }
             } else {
-                atomic_fetch_min_explicit(&tg_bnd_min_o, o, memory_order_relaxed);
-                atomic_fetch_max_explicit(&tg_bnd_max_o, o, memory_order_relaxed);
+                loc_min_o = min(loc_min_o, o);
+                loc_max_o = max(loc_max_o, o);
                 uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
                 if (pos < need_bnd) {
                     out_row[n_strict + pos] = int(idx);
                 }
             }
+        }
+    }
+    if (!fits_sram && need_bnd > 0u) {
+        uint sg_min_o = simd_min(loc_min_o);
+        uint sg_max_o = simd_max(loc_max_o);
+        if (lane == 0u) {
+            atomic_fetch_min_explicit(&tg_bnd_min_o, sg_min_o, memory_order_relaxed);
+            atomic_fetch_max_explicit(&tg_bnd_max_o, sg_max_o, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -262,63 +288,150 @@ def _build_hist11_fp16bin_topk_f32_kernel():
 
     if (fits_sram) {
         const uint n_bnd = min(atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed), MAX_BND);
-        for (uint i = tid; i < n_bnd; i += 256u) {
-            uint my_o = tg_bnd_ord[i];
-            int my_id = tg_bnd_idx[i];
-            uint rank = 0u;
-            for (uint j = 0u; j < n_bnd; ++j) {
-                uint oj = tg_bnd_ord[j];
-                if (oj > my_o || (oj == my_o && tg_bnd_idx[j] < my_id)) {
-                    rank += 1u;
+        if (n_bnd <= need_bnd) {
+            for (uint i = tid; i < n_bnd; i += 256u) {
+                out_row[n_strict + i] = tg_buf.bnd.idx[i];
+            }
+            return;
+        }
+        // Clean fast path (<= 32 boundary items): zero extra barriers or atomics.
+        if (n_bnd <= 32u) {
+            if (tid < n_bnd) {
+                uint my_o = tg_buf.bnd.ord[tid];
+                int my_id = tg_buf.bnd.idx[tid];
+                uint rank = 0u;
+                for (uint j = 0u; j < n_bnd; ++j) {
+                    uint oj = tg_buf.bnd.ord[j];
+                    if (oj > my_o || (oj == my_o && tg_buf.bnd.idx[j] < my_id)) {
+                        rank += 1u;
+                    }
+                }
+                if (rank < need_bnd) {
+                    out_row[n_strict + rank] = my_id;
                 }
             }
-            if (rank < need_bnd) {
-                out_row[n_strict + rank] = my_id;
+            return;
+        }
+        // Clustered SRAM boundary (33 <= n_bnd <= 1024): check constant-tie in O(n_bnd / 256) first.
+        uint bmin = 0xFFFFFFFFu;
+        uint bmax = 0u;
+        for (uint i = tid; i < n_bnd; i += 256u) {
+            uint oi = tg_buf.bnd.ord[i];
+            bmin = min(bmin, oi);
+            bmax = max(bmax, oi);
+        }
+        uint smin = simd_min(bmin);
+        uint smax = simd_max(bmax);
+        if (lane == 0u) {
+            atomic_fetch_min_explicit(&tg_bnd_min_o, smin, memory_order_relaxed);
+            atomic_fetch_max_explicit(&tg_bnd_max_o, smax, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
+            == atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed)) {
+            for (uint i = tid; i < need_bnd; i += 256u) {
+                out_row[n_strict + i] = tg_buf.bnd.idx[i];
             }
+            return;
+        }
+        // In-place TG-SRAM bitonic sort over padded power-of-2 P <= 1024 (O(n log^2 n / 256)).
+        const uint P = 1u << (32u - clz(n_bnd - 1u));
+        for (uint i = n_bnd + tid; i < P; i += 256u) {
+            tg_buf.bnd.idx[i] = 0x7FFFFFFF;
+            tg_buf.bnd.ord[i] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint half_p = P >> 1u;
+        for (uint k_sz = 2u; k_sz <= P; k_sz <<= 1u) {
+            for (uint j_sz = k_sz >> 1u; j_sz > 0u; j_sz >>= 1u) {
+                const uint block_mask = j_sz - 1u;
+                for (uint pair_id = tid; pair_id < half_p; pair_id += 256u) {
+                    uint idx0 = ((pair_id & ~block_mask) << 1u) | (pair_id & block_mask);
+                    uint idx1 = idx0 | j_sz;
+                    uint o0 = tg_buf.bnd.ord[idx0];
+                    uint o1 = tg_buf.bnd.ord[idx1];
+                    int i0 = tg_buf.bnd.idx[idx0];
+                    int i1 = tg_buf.bnd.idx[idx1];
+                    bool desc = ((idx0 & k_sz) == 0u);
+                    bool gt = (o0 > o1) || (o0 == o1 && i0 < i1);
+                    if (desc ? (!gt) : gt) {
+                        tg_buf.bnd.ord[idx0] = o1;
+                        tg_buf.bnd.ord[idx1] = o0;
+                        tg_buf.bnd.idx[idx0] = i1;
+                        tg_buf.bnd.idx[idx1] = i0;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint i = tid; i < need_bnd; i += 256u) {
+            out_row[n_strict + i] = tg_buf.bnd.idx[i];
         }
         return;
     }
 
     // Constant-score overflow fast path: every item in b_thresh has identical FP32 bits.
-    uint min_o = atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed);
-    uint max_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
-    if (min_o == max_o) return;
+    if (atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed)
+        == atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed)) return;
 
-    // Exact 3-pass 32-bit MSB radix fallback in TG SRAM for non-constant overflow rows.
+    // Exact MSB radix fallback over boundary bin [min_o, max_o] with vectorized float4 loads,
+    // tight live ranges (<= 39 GPRs on Apple10), skipping invariant high bit groups & Pass 6.
     uint prefix_val = 0u;
-    uint need_rem = topk;
-    const uint shifts[3] = {21u, 10u, 0u};
-    const uint masks[3]  = {0x7FFu, 0x7FFu, 0x3FFu};
-    const uint nbins[3]  = {2048u, 2048u, 1024u};
-    const uint pmasks[3] = {0x00000000u, 0xFFE00000u, 0xFFFFFC00u};
+    uint need_rem = need_bnd;
+    uint pass_start = 0u;
+    {
+        uint mn = atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed);
+        uint mx_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
+        uint df = mn ^ mx_o;
+        if ((df >> 10u) == 0u) {
+            pass_start = 2u;
+            prefix_val = mn & 0xFFFFFC00u;
+        } else if ((df >> 21u) == 0u) {
+            pass_start = 1u;
+            prefix_val = mn & 0xFFE00000u;
+        }
+    }
 
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        const uint sh = shifts[pass];
-        const uint msk = masks[pass];
-        const uint nb = nbins[pass];
-        const uint pm = pmasks[pass];
-
-        for (uint i = tid; i < 2048u; i += 256u) {
-            atomic_store_explicit(&tg_hist[i], 0u, memory_order_relaxed);
+    #pragma clang loop unroll(disable)
+    for (uint pass = pass_start; pass < 3u; ++pass) {
+        const uint nb = (pass == 2u) ? 1024u : 2048u;
+        for (uint i = tid; i < nb; i += 256u) {
+            atomic_store_explicit(&tg_buf.hist[i], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint i = tid; i < scan_lim; i += 256u) {
-            uint o = float_to_ord32(row_sc[i]);
-            if ((o & pm) == prefix_val) {
-                atomic_fetch_add_explicit(&tg_hist[(o >> sh) & msk], 1u, memory_order_relaxed);
+        {
+            const uint sh = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u);
+            const uint msk = (pass == 2u) ? 0x3FFu : 0x7FFu;
+            const uint pm = (pass == 0u) ? 0u : ((pass == 1u) ? 0xFFE00000u : 0xFFFFFC00u);
+            const uint mn = atomic_load_explicit(&tg_bnd_min_o, memory_order_relaxed);
+            const uint mx_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
+            for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
+                float4 v4 = _load_f4(row_sc + base);
+                #pragma clang loop unroll(disable)
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint o = float_to_ord32(v4[j]);
+                    if (o >= mn && o <= mx_o && (o & pm) == prefix_val) {
+                        atomic_fetch_add_explicit(&tg_buf.hist[(o >> sh) & msk], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+            if (vec_lim + tid < scan_lim) {
+                uint o = float_to_ord32(row_sc[vec_lim + tid]);
+                if (o >= mn && o <= mx_o && (o & pm) == prefix_val) {
+                    atomic_fetch_add_explicit(&tg_buf.hist[(o >> sh) & msk], 1u, memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint loc[8];
         uint s_loc = 0u;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint j = 0u; j < 8u; ++j) {
             uint idx_desc = tid * 8u + j;
-            uint v = (idx_desc < nb) ? atomic_load_explicit(&tg_hist[(nb - 1u) - idx_desc], memory_order_relaxed) : 0u;
-            loc[j] = v;
-            s_loc += v;
+            s_loc += (idx_desc < nb)
+                ? atomic_load_explicit(&tg_buf.hist[(nb - 1u) - idx_desc], memory_order_relaxed)
+                : 0u;
         }
         uint ex = simd_prefix_exclusive_sum(s_loc);
         uint tot = simd_sum(s_loc);
@@ -330,16 +443,16 @@ def _build_hist11_fp16bin_topk_f32_kernel():
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint off = 0u;
-        #pragma unroll
         for (uint s = 0u; s < 8u; ++s) {
             if (s < sg) off += sg_sums[s];
         }
         uint r_cur = off + ex;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint j = 0u; j < 8u; ++j) {
             uint idx_desc = tid * 8u + j;
             if (idx_desc < nb) {
-                uint nxt = r_cur + loc[j];
+                uint v = atomic_load_explicit(&tg_buf.hist[(nb - 1u) - idx_desc], memory_order_relaxed);
+                uint nxt = r_cur + v;
                 if (r_cur < need_rem && nxt >= need_rem) {
                     sh_bthresh = (nb - 1u) - idx_desc;
                     sh_nstrict = r_cur;
@@ -348,38 +461,44 @@ def _build_hist11_fp16bin_topk_f32_kernel():
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix_val |= (sh_bthresh << sh);
+        const uint sh2 = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u);
+        prefix_val |= (sh_bthresh << sh2);
         need_rem -= sh_nstrict;
     }
 
-    const uint o_thresh = prefix_val;
     if (tid == 0u) {
         atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
         atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
     }
-    // Synchronize prior Pass-2 optimistic device writes to `out_row` across simdgroups
-    // before the 3-pass radix fallback overwrites `out_row` (MSL §6.10).
+    // Synchronize prior Pass-2 optimistic device writes to `out_row[n_strict..topk-1]`
+    // before the overflow radix emit overwrites the boundary slice (MSL §6.10).
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    uint my_gt = 0u;
-    for (uint i = tid; i < scan_lim; i += 256u) {
-        if (float_to_ord32(row_sc[i]) > o_thresh) my_gt += 1u;
+    const uint n_bnd_gt = need_bnd - need_rem;
+    const uint mx_o = atomic_load_explicit(&tg_bnd_max_o, memory_order_relaxed);
+    for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
+        float4 v4 = _load_f4(row_sc + base);
+        #pragma clang loop unroll(disable)
+        for (uint j = 0u; j < 4u; ++j) {
+            uint o = float_to_ord32(v4[j]);
+            if (o > prefix_val && o <= mx_o) {
+                uint pos = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                if (pos < n_bnd_gt) out_row[n_strict + pos] = int(base + j);
+            } else if (o == prefix_val) {
+                uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                if (pos < need_rem) out_row[n_strict + n_bnd_gt + pos] = int(base + j);
+            }
+        }
     }
-    uint sg_gt = simd_sum(my_gt);
-    if (lane == 0u) sg_sums[sg] = sg_gt;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint total_gt = sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3]
-                  + sg_sums[4] + sg_sums[5] + sg_sums[6] + sg_sums[7];
-    uint tie_budget = (topk > total_gt) ? (topk - total_gt) : 0u;
-
-    for (uint i = tid; i < scan_lim; i += 256u) {
-        uint o = float_to_ord32(row_sc[i]);
-        if (o > o_thresh) {
+    if (vec_lim + tid < scan_lim) {
+        uint idx = vec_lim + tid;
+        uint o = float_to_ord32(row_sc[idx]);
+        if (o > prefix_val && o <= mx_o) {
             uint pos = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
-            if (pos < total_gt) out_row[pos] = int(i);
-        } else if (o == o_thresh) {
+            if (pos < n_bnd_gt) out_row[n_strict + pos] = int(idx);
+        } else if (o == prefix_val) {
             uint pos = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-            if (pos < tie_budget) out_row[total_gt + pos] = int(i);
+            if (pos < need_rem) out_row[n_strict + n_bnd_gt + pos] = int(idx);
         }
     }
     """

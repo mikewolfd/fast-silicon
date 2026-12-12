@@ -336,13 +336,13 @@ def test_j0_1_search_maxsim_wires_rerank_maxsim_fp16_metal_pure_cpu_mock(
     )
     monkeypatch.setattr(
         vc,
-        "q_center_fwht_pack_metal",
-        lambda q_mx, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2),
+        "_q_center_fwht_signs_metal",
+        lambda q_mx, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2)[1:],
     )
     monkeypatch.setattr(
         vc,
         "gw1b_maxsim_score_metal",
-        lambda qb, qn, qc, codes, norms, doffs, d: ck.gw1b_1bq_score_maxsim_fast(qb, qn, qc, codes, norms, doffs, d),
+        lambda qb, qn, qc, codes, norms, doffs, d, *, agg: ck.gw1b_1bq_score_maxsim_fast(qb, qn, qc, codes, norms, doffs, d, agg=agg),
     )
 
     mtl_i, mtl_s = idx.search_maxsim(q, k=4, rerank_top_r=8, use_metal=True)
@@ -1188,9 +1188,12 @@ def test_fs_4yz3_mac_mx_active_dispatches_e8_l5_and_filtered_gw1b_to_fastscan(
                 },
             )
             mp.setattr(
-                vc,
-                "q_center_fwht_pack_metal",
-                lambda q_mx, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2),
+                vc, "_q_center_fwht_signs_metal",
+                lambda q, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q), mu, r1, r2)[1:],
+            )
+            mp.setattr(
+                vc, "_q_center_fwht_rotate_metal",
+                lambda q, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q), mu, r1, r2)[::3],
             )
             mp.setattr(vc, mtl_sym, _fake_metal_ms)
             mp.setattr(vc, fs_score_sym, _wrap_fs_score)
